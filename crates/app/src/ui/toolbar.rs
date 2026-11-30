@@ -1197,31 +1197,27 @@ fn draw_qr_gen(p: &egui::Painter, r: Rect, c: Color32) {
     p.line_segment([Pos2::new(cx, cy - s), Pos2::new(cx, cy + s)], plus);
 }
 
-/// 长截图（转滚动截图）图标：竖长选框 + 向下箭头穿出——「往下滚着截
-/// 成长图」。箭头尾段用点状虚线（滚动进行中，内容在增加）。
+/// 长截图（转滚动截图）图标：竖长页面矩形 + 横向矩形交叠——「一屏接一屏
+/// 拼成长图」（2026-11-30 用户手绘稿）。只描边、无箭头，两个矩形共用中线。
 pub(crate) fn draw_scroll(p: &egui::Painter, r: Rect, c: Color32) {
     let s = Stroke::new(1.4, c);
     let w = r.width();
     let h = r.height();
-    // 竖长选框：四角括号（与截图选框同意象），比整框更贴「选区」
-    let bw = w * 0.42;
-    let bh = h * 0.30;
     let cx = r.center().x;
-    let top = r.min.y + h * 0.04;
-    let corner = |x0: f32, y0: f32, sx: f32, sy: f32| {
-        let seg = Stroke::new(1.4, c);
-        p.line_segment([Pos2::new(x0 + sx * bw, y0), Pos2::new(x0, y0)], seg);
-        p.line_segment([Pos2::new(x0, y0), Pos2::new(x0, y0 + sy * bh)], seg);
-    };
-    corner(cx - bw / 2.0, top, 1.0, 1.0);
-    corner(cx + bw / 2.0, top, -1.0, 1.0);
-    // 向下箭头：竖干在选框中线，翼在框内，尖端探出框下缘
-    let shaft_top = top + bh * 0.55;
-    let tip = top + h * 0.78;
-    p.line_segment([Pos2::new(cx, shaft_top), Pos2::new(cx, tip)], s);
-    for dx in [-w * 0.14, w * 0.14] {
-        p.line_segment([Pos2::new(cx + dx, tip - w * 0.14), Pos2::new(cx, tip)], s);
-    }
+
+    // 竖长页面：宽度 0.26w、高度 0.72h，从 0.14h 起（整体垂直居中）
+    let page = Rect::from_center_size(
+        Pos2::new(cx, r.min.y + h * 0.5),
+        Vec2::new(w * 0.26, h * 0.72),
+    );
+    // 横向一屏：宽度 0.46w、高度 0.22h，中心落在 0.44h（页面偏上处交叠）
+    let band = Rect::from_center_size(
+        Pos2::new(cx, r.min.y + h * 0.44),
+        Vec2::new(w * 0.46, h * 0.22),
+    );
+
+    p.rect_stroke(page, 0.0, s, StrokeKind::Inside);
+    p.rect_stroke(band, 0.0, s, StrokeKind::Inside);
 }
 
 pub(crate) fn draw_ocr(p: &egui::Painter, r: Rect, c: Color32) {
