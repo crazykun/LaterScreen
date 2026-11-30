@@ -33,15 +33,35 @@ pub(crate) const MIN_SINGLE_ROW_WINDOW_W: f32 = 720.0;
 /// 识别/生成/退出/复制），再窄也只增加行数，**任何动作都不收进二级菜
 /// 单**（2026-09-29 用户反馈：文字菜单与图标工具栏割裂、竖排展开遮挡
 /// 操作）。`preview` = 标注窗形态，阈值用 [`PREVIEW_BAR_W`]（无尺寸编辑）；
-/// 长截图按钮被配置隐藏时覆盖层阈值减去一枚按钮（BTN + 间距），避免
-/// 「按钮没了却仍判双行」。
-fn single_row(available_width: f32, preview: bool, scroll_btn: bool) -> bool {
-    let need = if preview {
-        PREVIEW_BAR_W
-    } else {
-        BAR_W - if scroll_btn { 0.0 } else { BTN + 2.0 }
-    };
+/// 被配置隐藏的可选按钮按枚数从基准阈值扣掉（每枚 BTN + 间距），避免
+/// 「按钮没了却仍判双行」。隐藏枚数见 [`hidden_action_buttons`]。
+fn single_row(available_width: f32, preview: bool, hidden: u32) -> bool {
+    let base = if preview { PREVIEW_BAR_W } else { BAR_W };
+    let need = base - hidden as f32 * (BTN + 2.0);
     available_width >= need
+}
+
+/// 相对最坏布局（可选按钮全显示）被配置隐藏的图标按钮枚数，用于缩短单行
+/// 判定阈值。长截图按钮仅覆盖层形态出现；二维码按钮组（识别 + 生成）两种
+/// 形态都出现。预览形态的最坏布局本就不含长截图按钮，故不重复扣减。
+pub(crate) fn hidden_action_buttons(app: &SnipApp) -> u32 {
+    hidden_button_count(
+        app.preview,
+        app.config.show_scroll_button,
+        app.config.show_qr_buttons,
+    )
+}
+
+/// 纯逻辑版：便于单测钉住「长截图仅覆盖层、二维码两种形态」的组合。
+fn hidden_button_count(preview: bool, show_scroll: bool, show_qr: bool) -> u32 {
+    let mut n = 0;
+    if !preview && !show_scroll {
+        n += 1;
+    }
+    if !show_qr {
+        n += 2;
+    }
+    n
 }
 
 const TOOLS: &[(Tool, &str)] = &[
@@ -82,14 +102,14 @@ pub fn show(app: &mut SnipApp, ctx: &egui::Context) {
     // 窄屏分两行，行数还会随折行增加；提前为工具栏预留高度，避免贴屏底被裁。
     // Record（录屏/滚动截图框选）的调整阶段恒为单行精简条，与宽屏同高
     let record_adjust = app.mode == super::Mode::Record;
-    let scroll_btn = !app.preview && app.config.show_scroll_button;
-    let bar_height = if record_adjust || single_row(available_width, app.preview, scroll_btn) {
-        40.0
-    } else if available_width < 320.0 {
-        136.0
-    } else {
-        96.0
-    };
+    let bar_height =
+        if record_adjust || single_row(available_width, app.preview, hidden_action_buttons(app)) {
+            40.0
+        } else if available_width < 320.0 {
+            136.0
+        } else {
+            96.0
+        };
     // 预览模式（滚动长截图标注）：工具栏常驻窗口底部居中；
     // 窗口比工具栏窄时靠左钳住，保证第一批按钮可达（右侧溢出可拉宽窗口）
     let (x, y) = if app.preview {
@@ -199,9 +219,10 @@ pub(crate) const DOCKED_SINGLE_H: f32 = 40.0;
 /// 停靠条双行最大高度：窄窗口时编辑控件一行、交付动作一行。
 pub(crate) const DOCKED_H: f32 = 80.0;
 
-pub(crate) fn docked_height(available_width: f32) -> f32 {
-    // 停靠条只在滚动标注窗（preview 形态）出现，阈值恒取预览版
-    if single_row((available_width - DOCKED_PAD_X).max(0.0), true, false) {
+pub(crate) fn docked_height(available_width: f32, hidden: u32) -> f32 {
+    // 停靠条只在滚动标注窗（preview 形态）出现，阈值恒取预览版；
+    // hidden 必须与 bar_contents 同源，否则画布预留高度与实际行数不一致
+    if single_row((available_width - DOCKED_PAD_X).max(0.0), true, hidden) {
         DOCKED_SINGLE_H
     } else {
         DOCKED_H
@@ -216,7 +237,7 @@ const DOCKED_PAD_X: f32 = 8.0;
 /// 悬浮行为。视觉与悬浮条同源（panel_fill + 顶部 1px 分隔线），按钮排布
 /// 复用 bar_contents。
 pub(crate) fn show_docked(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let dock_h = docked_height(ui.available_width());
+    let dock_h = docked_height(ui.available_width(), hidden_action_buttons(app));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), dock_h), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 0.0, ui.visuals().panel_fill);
@@ -503,8 +524,11 @@ pub(crate) fn window_chrome(ui: &mut egui::Ui, id_seed: &str, title: &str) -> bo
 /// 交付动作固定一行（动作全为图标，折行时仍可全部展示）。
 fn bar_contents(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.spacing_mut().item_spacing.x = 2.0;
-    let scroll_btn = !app.preview && app.config.show_scroll_button;
-    if single_row(ui.available_width(), app.preview, scroll_btn) {
+    if single_row(
+        ui.available_width(),
+        app.preview,
+        hidden_action_buttons(app),
+    ) {
         ui.horizontal(|ui| {
             editing_controls(app, ui);
             ui.separator();
@@ -590,11 +614,10 @@ fn editing_controls(app: &mut SnipApp, ui: &mut egui::Ui) {
 }
 
 /// 绘制全部交付与退出动作（全图标，任何窗口宽度都直接展示）。
-/// 保存、上传、贴图和识别会触发各自业务流程；生成二维码弹出输入浮层。
+/// 上传、贴图和识别会触发各自业务流程；生成二维码弹出输入浮层；
+/// 保存（下载样式）移到关闭按钮紧前面，让「保存 / 关闭 / 复制」三个
+/// 结束会话的动作聚在右端。
 fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
-    if action_button(ui, true, "保存为 PNG (Ctrl+S)", draw_save) {
-        app.save_and_exit(ctx);
-    }
     // 上传（M15）：仅在配置了 [upload].command 时显示；上传中转禁用态防连点
     if app.config.upload_command().is_some() {
         let busy = app.upload_job.is_some();
@@ -623,18 +646,27 @@ fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     {
         app.handoff_to_scroll(ctx);
     }
-    if action_button(ui, true, "识别选区内的二维码", draw_qr) {
+    // 二维码按钮组（识别 + 生成）由 show_qr_buttons 成组控制；OCR 是文字
+    // 识别、不属于二维码组，隐藏二维码时仍保留。
+    if app.config.show_qr_buttons && action_button(ui, true, "识别选区内的二维码", draw_qr)
+    {
         app.scan_qr(ctx);
     }
     if action_button(ui, true, "识别选区内的文字 (OCR)", draw_ocr) {
         app.scan_ocr(ctx);
     }
-    qr_generate_button(app, ui, ctx);
+    if app.config.show_qr_buttons {
+        qr_generate_button(app, ui, ctx);
+    }
 
-    // 右端收尾一对「退出」语义：关闭 = 不交付直接退出（悬停品牌红提示），
-    // 紧贴绿色复制按钮——「要走」的两个出口挨在一起，与前面的交付动作分组
+    // 右端收尾一组结束动作：保存（下载样式，交付后退出）、关闭（不交付
+    // 直接退出，悬停品牌红提示）、复制（绿色主操作，交付后退出）。三者
+    // 挨在一起，与前面的标注/识别动作用一个间隔分组。
     ui.add_space(6.0);
 
+    if action_button(ui, true, "保存为 PNG (Ctrl+S)", draw_save) {
+        app.save_and_exit(ctx);
+    }
     if close_button(ui) {
         // 关闭只发出窗口退出请求，不保存、不复制，避免与主操作混淆。
         app.request_close(ctx);
@@ -1426,15 +1458,41 @@ mod tests {
     /// 预览窗仍是单行。
     #[test]
     fn row_layout_switches_at_bar_width() {
-        assert!(single_row(1200.0, false, true), "宽屏应单行");
-        assert!(!single_row(620.0, false, true), "中窄窗口应折行两行");
-        assert!(!single_row(260.0, false, true), "极窄窗口应折行两行");
-        assert!(single_row(700.0, true, false), "预览窗 700pt 应单行");
-        assert!(!single_row(620.0, true, false), "预览窗 620pt 应折行两行");
-        // 长截图按钮隐藏时覆盖层阈值减一枚按钮：760pt 在显示按钮时双行、
-        // 隐藏后单行（BAR_W 800 − BTN 24 − 间距 2 = 774）
-        assert!(!single_row(760.0, false, true), "按钮显示时 760pt 应双行");
-        assert!(single_row(780.0, false, false), "按钮隐藏后 780pt 应单行");
+        // 全部按钮显示（hidden=0）
+        assert!(single_row(1200.0, false, 0), "宽屏应单行");
+        assert!(!single_row(620.0, false, 0), "中窄窗口应折行两行");
+        assert!(!single_row(260.0, false, 0), "极窄窗口应折行两行");
+        assert!(single_row(700.0, true, 0), "预览窗 700pt 应单行");
+        assert!(!single_row(620.0, true, 0), "预览窗 620pt 应折行两行");
+        // 隐藏按钮按枚数从阈值扣（每枚 BTN 24 + 间距 2 = 26）：
+        // 760pt 全显示时双行、隐藏长截图 1 枚后单行（800−26=774）
+        assert!(!single_row(760.0, false, 0), "按钮全显示时 760pt 应双行");
+        assert!(single_row(780.0, false, 1), "隐藏 1 枚后 780pt 应单行");
+        // 二维码组隐藏 2 枚（800−52=748）：750pt 转入单行
+        assert!(!single_row(740.0, false, 2), "隐藏 2 枚时 740pt 仍双行");
+        assert!(single_row(750.0, false, 2), "隐藏 2 枚后 750pt 应单行");
+        // 长截图 + 二维码组全隐藏 3 枚（800−78=722）：730pt 单行
+        assert!(single_row(730.0, false, 3), "隐藏 3 枚后 730pt 应单行");
+        // 预览窗阈值 680 同样随隐藏枚数缩：660pt 隐藏 2 枚后单行
+        assert!(!single_row(660.0, true, 0), "预览窗 660pt 全显示时双行");
+        assert!(single_row(660.0, true, 2), "预览窗隐藏 2 枚后 660pt 单行");
+    }
+
+    /// 隐藏枚数计算：长截图仅覆盖层计 1 枚、二维码组两种形态都计 2 枚。
+    #[test]
+    fn hidden_button_count_matches_optional_buttons() {
+        // 全显示 = 0 枚
+        assert_eq!(hidden_button_count(false, true, true), 0);
+        assert_eq!(hidden_button_count(true, true, true), 0);
+        // 覆盖层关长截图 = 1 枚；预览形态长截图本就不出现，仍 0 枚
+        assert_eq!(hidden_button_count(false, false, true), 1);
+        assert_eq!(hidden_button_count(true, false, true), 0);
+        // 关二维码组 = 2 枚（两种形态都显示过这组按钮）
+        assert_eq!(hidden_button_count(false, true, false), 2);
+        assert_eq!(hidden_button_count(true, true, false), 2);
+        // 全关：覆盖层 3 枚、预览 2 枚
+        assert_eq!(hidden_button_count(false, false, false), 3);
+        assert_eq!(hidden_button_count(true, false, false), 2);
     }
 
     /// 离屏 egui 布局一次标注工具栏，返回 Frame::popup 外框实测宽度。
@@ -1443,6 +1501,10 @@ mod tests {
     /// 构造（eframe CreationContext 私有字段无法跨 crate 手工造）。
     fn measure_bar(preview: bool, tool: Tool, upload: bool) -> f32 {
         let mut config = crate::config::Config::load();
+        // 最坏布局 = 可选按钮全显示；钉住两个开关，避免本机 config.toml
+        // 关掉按钮后实测偏窄、把阈值测得过小（测试不受磁盘配置污染）。
+        config.show_scroll_button = true;
+        config.show_qr_buttons = true;
         if upload {
             config.upload.command = vec!["upload-cmd".to_string()];
         }

@@ -92,7 +92,10 @@ pub fn show_scrolled(app: &mut SnipApp, ui: &mut egui::Ui, texture: &TextureHand
     // 保持原悬浮行为（可缩放宽、会折行，见 ui() 分流注释）
     let dock_reserve =
         if matches!(app.stage, super::Stage::Editing) && lscreen_capture::is_wayland() {
-            super::toolbar::docked_height(ui.available_width())
+            super::toolbar::docked_height(
+                ui.available_width(),
+                super::toolbar::hidden_action_buttons(app),
+            )
         } else {
             0.0
         };

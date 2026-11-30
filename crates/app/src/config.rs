@@ -109,6 +109,8 @@ pub struct Config {
     pub open_dir_after_save: bool,
     /// 截图覆盖层工具栏显示「长截图」按钮（点击把当前选区转交滚动截图）
     pub show_scroll_button: bool,
+    /// 截图覆盖层工具栏显示二维码按钮组（识别二维码 + 生成二维码）
+    pub show_qr_buttons: bool,
     /// 截图历史保留条数（1-50，默认 10）；超限裁最旧
     pub history_max: usize,
     /// 历史面板里点击缩略图复制成功后自动关闭面板
@@ -151,6 +153,7 @@ impl Default for Config {
             copy_auto_exit: true,
             open_dir_after_save: false,
             show_scroll_button: true,
+            show_qr_buttons: true,
             history_max: 10,
             history_close_after_copy: false,
             record_format: "gif".to_string(),
@@ -488,6 +491,19 @@ mod tests {
     fn unknown_fields_ignored() {
         let c = cfg("future_field = 42\nfilename_template = \"shot_{YYYY}\"");
         assert_eq!(c.filename_template, "shot_{YYYY}");
+    }
+
+    /// 工具栏可选按钮开关：老配置缺省保持全部显示（零配置不变），
+    /// 显式写 false 可分别关掉长截图 / 二维码按钮组。
+    #[test]
+    fn toolbar_button_toggles_default_on_and_can_be_disabled() {
+        assert!(cfg("").show_scroll_button);
+        assert!(cfg("").show_qr_buttons);
+        let c = cfg("show_scroll_button = false\nshow_qr_buttons = false\n");
+        assert!(!c.show_scroll_button);
+        assert!(!c.show_qr_buttons);
+        // 只关二维码时长截图仍开，互不串扰
+        assert!(cfg("show_qr_buttons = false\n").show_scroll_button);
     }
 
     #[test]

@@ -1123,6 +1123,11 @@ impl SettingsApp {
                 &mut self.cfg.show_scroll_button,
                 "工具栏显示「长截图」按钮（把当前选区转给滚动截图）",
             );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.show_qr_buttons,
+                "工具栏显示二维码按钮（识别二维码 + 生成二维码）",
+            );
         });
     }
 
