@@ -1229,28 +1229,43 @@ fn draw_qr_gen(p: &egui::Painter, r: Rect, c: Color32) {
     p.line_segment([Pos2::new(cx, cy - s), Pos2::new(cx, cy + s)], plus);
 }
 
-/// 长截图（转滚动截图）图标：竖长页面矩形 + 横向矩形交叠——「一屏接一屏
-/// 拼成长图」（2026-11-30 用户手绘稿）。两框放大到接近占满按钮、加粗空心
-/// 描边，交叠清爽；只描边不填充，共用中线。
+/// 长截图（转滚动截图）图标：竖长页面 + 横向一屏的「十字形空心外轮廓」
+/// ——两矩形求并集，内部不画交叠线，一屏接一屏拼成长图（2026-11-30 用户
+/// 手绘稿 + 「弄个空心的」）。按像素对齐相邻图标：描边 1.4（与贴图/撤销
+/// 同档）、墨水覆盖率 ~38%（保存 22% / 二维码 41% 区间）、外轮廓撑到
+/// 画布 99×96%。此前两框各自描边会挤出「回」字墨块（覆盖率 51%），
+/// 放大反而更糊，故改为单一闭合轮廓。
 pub(crate) fn draw_scroll(p: &egui::Painter, r: Rect, c: Color32) {
-    let s = Stroke::new(1.8, c);
     let w = r.width();
     let h = r.height();
     let cx = r.center().x;
 
-    // 竖长页面：0.56w×0.84h，垂直居中，上下探到按钮边缘附近
-    let page = Rect::from_center_size(
-        Pos2::new(cx, r.min.y + h * 0.5),
-        Vec2::new(w * 0.56, h * 0.84),
-    );
-    // 横向一屏：0.86w×0.32h，中心偏上 0.42h，左右明显超出竖框
-    let band = Rect::from_center_size(
-        Pos2::new(cx, r.min.y + h * 0.42),
-        Vec2::new(w * 0.86, h * 0.32),
-    );
+    // 竖长页面宽 0.50w、上下撑到 0.07..0.93h；横向一屏宽 0.90w、
+    // 高 0.26h，中心偏上 0.44h。两者并集 = 12 顶点的十字闭合轮廓。
+    let xl = cx - w * 0.25;
+    let xr = cx + w * 0.25;
+    let xl_band = cx - w * 0.45;
+    let xr_band = cx + w * 0.45;
+    let top = r.min.y + h * 0.07;
+    let bottom = r.min.y + h * 0.93;
+    let band_top = r.min.y + h * (0.44 - 0.13);
+    let band_bottom = r.min.y + h * (0.44 + 0.13);
 
-    p.rect_stroke(page, 0.0, s, StrokeKind::Inside);
-    p.rect_stroke(band, 0.0, s, StrokeKind::Inside);
+    let pts = vec![
+        Pos2::new(xl, top),
+        Pos2::new(xr, top),
+        Pos2::new(xr, band_top),
+        Pos2::new(xr_band, band_top),
+        Pos2::new(xr_band, band_bottom),
+        Pos2::new(xr, band_bottom),
+        Pos2::new(xr, bottom),
+        Pos2::new(xl, bottom),
+        Pos2::new(xl, band_bottom),
+        Pos2::new(xl_band, band_bottom),
+        Pos2::new(xl_band, band_top),
+        Pos2::new(xl, band_top),
+    ];
+    p.add(Shape::closed_line(pts, Stroke::new(1.4, c)));
 }
 
 pub(crate) fn draw_ocr(p: &egui::Painter, r: Rect, c: Color32) {
