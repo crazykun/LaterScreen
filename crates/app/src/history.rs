@@ -462,19 +462,20 @@ pub fn index_mtime() -> Option<std::time::SystemTime> {
     index_path().metadata().ok().and_then(|m| m.modified().ok())
 }
 
-/// 记录一张已编码为 RGBA 的图片到历史。`source` 为可选源文件路径
+/// 记录一张已编码为 RGBA 的图片到历史，返回新建条目的副本文件名（供成功
+/// 后回填 url，如 M20 图床上传）。`source` 为可选源文件路径
 /// （录屏传实际视频文件，其余传 None 即用副本自身）。
-pub fn record_rgba(rgba: &[u8], w: u32, h: u32, kind: Kind, source: Option<&std::path::Path>) {
-    let Some(img) = image::RgbaImage::from_raw(w, h, rgba.to_vec()) else {
-        return;
-    };
+pub fn record_rgba_named(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    kind: Kind,
+    source: Option<&std::path::Path>,
+) -> Option<String> {
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
     let mut png = Vec::new();
-    if img
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .is_err()
-    {
-        return;
-    }
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
     record_png(
         &png,
         kind,
@@ -482,7 +483,12 @@ pub fn record_rgba(rgba: &[u8], w: u32, h: u32, kind: Kind, source: Option<&std:
         w,
         h,
         crate::config::Config::load().history_max(),
-    );
+    )
+}
+
+/// `record_rgba_named` 的忽略返回值版（历史行为不变，调用方不关心副本名）。
+pub fn record_rgba(rgba: &[u8], w: u32, h: u32, kind: Kind, source: Option<&std::path::Path>) {
+    let _ = record_rgba_named(rgba, w, h, kind, source);
 }
 
 /// 记录一个已落盘的图片文件（PNG）到历史：解码 → 复制为 PNG 副本。

@@ -16,13 +16,16 @@ pub(crate) const BTN: f32 = 24.0;
 /// 宽屏工具栏的目标宽度，用于位置夹取与单/双行布局判定；实际宽度仍受
 /// 窗口可用宽度限制。两种形态的单行需求不同（离屏实测，最坏布局 =
 /// 文本工具加已配置上传，见 tests::bar_width_consts_cover_measured_single_row）：
-/// 覆盖层模式带尺寸编辑最坏 791pt（v0.15.5 加「长截图」按钮后 780 <
-/// 791.3）、预览标注窗（无尺寸编辑）最坏 662pt。760 是旧值——v0.13
+/// 覆盖层模式带尺寸编辑最坏实测 791pt（v0.15.5 加「长截图」按钮后 780
+/// < 791.3）；2026-11-30 加「图床」按钮后绝对最坏布局再 +1 枚按钮
+/// （BTN 24 + 间距 2 = 26），故 800 + 26 = 826。图床默认关闭时
+/// hidden=1，阈值扣回 800，与加图床前完全一致。760 是旧值——v0.13
 /// 加入新按钮后 760 < 765，出现「判定单行却放不下」的溢出（用户反馈
 /// 「工具栏换行了」的根因之一）。
-const BAR_W: f32 = 800.0;
-/// 预览标注窗的单行判定阈值：无尺寸编辑一行，控件少一截（实测 662pt）。
-const PREVIEW_BAR_W: f32 = 680.0;
+const BAR_W: f32 = 826.0;
+/// 预览标注窗的单行判定阈值：无尺寸编辑一行，控件少一截（实测 662pt，
+/// 含图床按钮后 662 + 26 = 688，取 706 留余量）。
+const PREVIEW_BAR_W: f32 = 706.0;
 /// 标注窗（滚动预览 / `annotate` 子命令 / Wayland 标注窗）的宽度下限 =
 /// 预览单行实测需求（662pt）+ show() 的 8pt 可用宽折减 + 余量，取整 720。
 /// 低于它工具栏折成两行（v0.13 反馈），窗宽下限由本常量保底（R10）。
@@ -41,25 +44,30 @@ fn single_row(available_width: f32, preview: bool, hidden: u32) -> bool {
     available_width >= need
 }
 
-/// 相对最坏布局（可选按钮全显示）被配置隐藏的图标按钮枚数，用于缩短单行
-/// 判定阈值。长截图按钮仅覆盖层形态出现；二维码按钮组（识别 + 生成）两种
-/// 形态都出现。预览形态的最坏布局本就不含长截图按钮，故不重复扣减。
+/// 相对最坏布局（可选按钮全显示，含图床）被配置隐藏的图标按钮枚数，用于
+/// 缩短单行判定阈值。长截图仅覆盖层出现；二维码组（识别+生成）与图床按钮
+/// 两种形态都出现。预览形态最坏布局本就不含长截图，故不重复扣减。
 pub(crate) fn hidden_action_buttons(app: &SnipApp) -> u32 {
     hidden_button_count(
         app.preview,
         app.config.show_scroll_button,
         app.config.show_qr_buttons,
+        app.config.image_host.usable(),
     )
 }
 
-/// 纯逻辑版：便于单测钉住「长截图仅覆盖层、二维码两种形态」的组合。
-fn hidden_button_count(preview: bool, show_scroll: bool, show_qr: bool) -> u32 {
+/// 纯逻辑版：便于单测钉住各可选按钮在两种形态下的隐藏枚数。
+/// `show_host` = 图床按钮当前是否显示（配置开关 + 凭据齐备）。
+fn hidden_button_count(preview: bool, show_scroll: bool, show_qr: bool, show_host: bool) -> u32 {
     let mut n = 0;
     if !preview && !show_scroll {
         n += 1;
     }
     if !show_qr {
         n += 2;
+    }
+    if !show_host {
+        n += 1;
     }
     n
 }
@@ -630,6 +638,21 @@ fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.upload_and_exit(ctx);
         }
     }
+    // 上传到图床（M20）：仅在配置开关打开 + 凭据齐备时显示（usable()）。
+    // 点击先进确认态，确认后才外发；上传中与外部命令上传共用 upload_job
+    // 禁用态，避免两条上传链路并发。
+    if app.config.image_host.usable() {
+        let busy = app.upload_job.is_some();
+        let name = app.config.image_host.display_name();
+        let tip = if busy {
+            "上传中…".to_string()
+        } else {
+            format!("上传到 {name}：把当前截图发出，图片 URL 自动复制")
+        };
+        if action_button(ui, !busy, &tip, draw_host_upload) {
+            app.request_host_upload(ctx);
+        }
+    }
     if action_button(ui, true, "贴图：把选区钉在屏幕上 (Ctrl+P)", draw_pin) {
         app.pin_and_exit(ctx);
     }
@@ -1163,6 +1186,30 @@ pub(crate) fn draw_pin(p: &egui::Painter, r: Rect, c: Color32) {
     p.line_segment([Pos2::new(head.x + rad, head.y + rad * 0.45), tip], s);
 }
 
+/// 上传到图床（M20）：下载/保存图标绕中心旋转 180°——下行箭头变上行、
+/// 底部托盘线变顶部横线，与 `draw_save` 严格对仗（用户指定「下载按钮
+/// 旋转 180°」）。`r` 为正方形画布，`y(t)` 把 `draw_save` 的
+/// `r.min.y + w*t` 镜像成 `r.max.y - w*t`。
+pub(crate) fn draw_host_upload(p: &egui::Painter, r: Rect, c: Color32) {
+    let s = Stroke::new(1.5, c);
+    let w = r.width();
+    let cx = r.center().x;
+    let y = |t: f32| r.max.y - w * t;
+    // 竖干（原 0.10..0.58 镜像后箭头尖端朝上）
+    p.line_segment([Pos2::new(cx, y(0.10)), Pos2::new(cx, y(0.58))], s);
+    for dx in [-w * 0.22, w * 0.22] {
+        p.line_segment([Pos2::new(cx + dx, y(0.36)), Pos2::new(cx, y(0.58))], s);
+    }
+    // 顶部托盘横线（原底部 0.88 镜像到 0.12）
+    p.line_segment(
+        [
+            Pos2::new(r.min.x + w * 0.10, y(0.88)),
+            Pos2::new(r.min.x + w * 0.90, y(0.88)),
+        ],
+        s,
+    );
+}
+
 /// 上传（M15）：云朵 + 上行箭头——「发出去」语义，与保存（下行入托盘）对仗。
 /// 云底用三段折线拼碗形，避免圆弧 API 的跨版本差异。
 pub(crate) fn draw_upload(p: &egui::Painter, r: Rect, c: Color32) {
@@ -1473,55 +1520,66 @@ mod tests {
     /// 预览窗仍是单行。
     #[test]
     fn row_layout_switches_at_bar_width() {
-        // 全部按钮显示（hidden=0）
+        // 基准 BAR_W=826（覆盖层全按钮，含图床）、PREVIEW_BAR_W=706
+        // （预览全按钮）；每隐藏一枚按钮从阈值扣 26（BTN 24 + 间距 2）。
+        // hidden=0 = 所有可选按钮全显示（含图床开启）
         assert!(single_row(1200.0, false, 0), "宽屏应单行");
         assert!(!single_row(620.0, false, 0), "中窄窗口应折行两行");
         assert!(!single_row(260.0, false, 0), "极窄窗口应折行两行");
-        assert!(single_row(700.0, true, 0), "预览窗 700pt 应单行");
+        assert!(single_row(720.0, true, 0), "预览窗 720pt 应单行");
         assert!(!single_row(620.0, true, 0), "预览窗 620pt 应折行两行");
-        // 隐藏按钮按枚数从阈值扣（每枚 BTN 24 + 间距 2 = 26）：
-        // 760pt 全显示时双行、隐藏长截图 1 枚后单行（800−26=774）
-        assert!(!single_row(760.0, false, 0), "按钮全显示时 760pt 应双行");
-        assert!(single_row(780.0, false, 1), "隐藏 1 枚后 780pt 应单行");
-        // 二维码组隐藏 2 枚（800−52=748）：750pt 转入单行
-        assert!(!single_row(740.0, false, 2), "隐藏 2 枚时 740pt 仍双行");
-        assert!(single_row(750.0, false, 2), "隐藏 2 枚后 750pt 应单行");
-        // 长截图 + 二维码组全隐藏 3 枚（800−78=722）：730pt 单行
-        assert!(single_row(730.0, false, 3), "隐藏 3 枚后 730pt 应单行");
-        // 预览窗阈值 680 同样随隐藏枚数缩：660pt 隐藏 2 枚后单行
-        assert!(!single_row(660.0, true, 0), "预览窗 660pt 全显示时双行");
-        assert!(single_row(660.0, true, 2), "预览窗隐藏 2 枚后 660pt 单行");
+        // hidden=1（默认：图床关）→ 826−26=800：790 双行、810 单行，
+        // 与加图床功能前的阈值完全一致
+        assert!(!single_row(790.0, false, 1), "默认配置 790pt 应双行");
+        assert!(single_row(810.0, false, 1), "默认配置 810pt 应单行");
+        // hidden=3（图床 + 二维码组关）→ 826−78=748：740 双行、750 单行
+        assert!(!single_row(740.0, false, 3), "隐藏 3 枚时 740pt 仍双行");
+        assert!(single_row(750.0, false, 3), "隐藏 3 枚后 750pt 应单行");
+        // hidden=4（覆盖层全关）→ 826−104=722：730 单行
+        assert!(single_row(730.0, false, 4), "隐藏 4 枚后 730pt 应单行");
+        // 预览 hidden=1（图床关）→ 706−26=680：670 双行、690 单行
+        assert!(!single_row(670.0, true, 1), "预览窗默认 670pt 应双行");
+        assert!(single_row(690.0, true, 1), "预览窗默认 690pt 应单行");
     }
 
-    /// 隐藏枚数计算：长截图仅覆盖层计 1 枚、二维码组两种形态都计 2 枚。
+    /// 隐藏枚数：长截图仅覆盖层计 1、二维码组两种形态各计 2、图床两种
+    /// 形态各计 1。默认配置（图床关、长截图/二维码开）覆盖层=1、预览=1。
     #[test]
     fn hidden_button_count_matches_optional_buttons() {
-        // 全显示 = 0 枚
-        assert_eq!(hidden_button_count(false, true, true), 0);
-        assert_eq!(hidden_button_count(true, true, true), 0);
-        // 覆盖层关长截图 = 1 枚；预览形态长截图本就不出现，仍 0 枚
-        assert_eq!(hidden_button_count(false, false, true), 1);
-        assert_eq!(hidden_button_count(true, false, true), 0);
-        // 关二维码组 = 2 枚（两种形态都显示过这组按钮）
-        assert_eq!(hidden_button_count(false, true, false), 2);
-        assert_eq!(hidden_button_count(true, true, false), 2);
-        // 全关：覆盖层 3 枚、预览 2 枚
-        assert_eq!(hidden_button_count(false, false, false), 3);
-        assert_eq!(hidden_button_count(true, false, false), 2);
+        // 全显示（含图床）= 0 枚
+        assert_eq!(hidden_button_count(false, true, true, true), 0);
+        assert_eq!(hidden_button_count(true, true, true, true), 0);
+        // 默认：图床关 = 1 枚（两种形态都少这一枚）
+        assert_eq!(hidden_button_count(false, true, true, false), 1);
+        assert_eq!(hidden_button_count(true, true, true, false), 1);
+        // 覆盖层关长截图（图床仍开）= 1 枚；预览长截图本就不出现，仍 0
+        assert_eq!(hidden_button_count(false, false, true, true), 1);
+        assert_eq!(hidden_button_count(true, false, true, true), 0);
+        // 关二维码组（图床开）= 2 枚
+        assert_eq!(hidden_button_count(false, true, false, true), 2);
+        assert_eq!(hidden_button_count(true, true, false, true), 2);
+        // 全关：覆盖层 长截图1+二维码2+图床1=4、预览 二维码2+图床1=3
+        assert_eq!(hidden_button_count(false, false, false, false), 4);
+        assert_eq!(hidden_button_count(true, false, false, false), 3);
     }
 
     /// 离屏 egui 布局一次标注工具栏，返回 Frame::popup 外框实测宽度。
-    /// `tool`/`upload` 用于凑最坏布局（文本工具多一枚「文字背景」图标、
-    /// 配置了上传命令多一枚上传按钮）。会话经 [`SnipApp::from_init`]
-    /// 构造（eframe CreationContext 私有字段无法跨 crate 手工造）。
-    fn measure_bar(preview: bool, tool: Tool, upload: bool) -> f32 {
+    /// `tool`/`upload`/`host` 用于凑绝对最坏布局（文本工具多一枚「文字
+    /// 背景」图标、配置了上传命令多一枚上传按钮、图床开关+凭据齐备多一枚
+    /// 图床按钮）。会话经 [`SnipApp::from_init`] 构造（eframe
+    /// CreationContext 私有字段无法跨 crate 手工造）。
+    fn measure_bar(preview: bool, tool: Tool, upload: bool, host: bool) -> f32 {
         let mut config = crate::config::Config::load();
-        // 最坏布局 = 可选按钮全显示；钉住两个开关，避免本机 config.toml
+        // 最坏布局 = 可选按钮全显示；钉住各开关，避免本机 config.toml
         // 关掉按钮后实测偏窄、把阈值测得过小（测试不受磁盘配置污染）。
         config.show_scroll_button = true;
         config.show_qr_buttons = true;
         if upload {
             config.upload.command = vec!["upload-cmd".to_string()];
+        }
+        if host {
+            config.image_host.show_button = true;
+            config.image_host.token = "test-token".into();
         }
         let shot = lscreen_capture::Screenshot {
             rgba: vec![0u8; 4 * 4],
@@ -1616,8 +1674,9 @@ mod tests {
     /// 后续加按钮时同步调常量。
     #[test]
     fn bar_width_consts_cover_measured_single_row() {
-        let worst_preview = measure_bar(true, Tool::Text, true);
-        let worst_overlay = measure_bar(false, Tool::Text, true);
+        // 绝对最坏布局：文本工具 + 上传已配 + 图床已显示
+        let worst_preview = measure_bar(true, Tool::Text, true, true);
+        let worst_overlay = measure_bar(false, Tool::Text, true, true);
         println!("实测单行外框宽：preview={worst_preview:.1}pt overlay={worst_overlay:.1}pt");
         // 覆盖层/预览的判定阈值 ≥ 各自实测需求 + 余量：available==阈值
         // 判单行时必须真放得下

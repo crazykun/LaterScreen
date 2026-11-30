@@ -15,6 +15,7 @@ mod drag;
 mod export;
 mod font;
 mod history;
+mod image_host;
 // mac 裸 F1–F12 热键拦截兜底层（CGEventTap + 辅助功能权限），仅 mac 编译
 mod instance;
 #[cfg(target_os = "macos")]

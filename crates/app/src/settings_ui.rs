@@ -49,6 +49,7 @@ enum SettingsTab {
     #[default]
     General,
     Screenshot,
+    ImageHost,
     Record,
     Ocr,
     Hotkeys,
@@ -58,9 +59,10 @@ enum SettingsTab {
 impl SettingsTab {
     /// 导航顺序即展示顺序；label/icon 一一对应，新增变体时两处同步补
     /// （label 的 match 不带通配分支，漏加会编译失败）。
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Screenshot,
+        Self::ImageHost,
         Self::Record,
         Self::Ocr,
         Self::Hotkeys,
@@ -71,6 +73,7 @@ impl SettingsTab {
         match self {
             Self::General => "通用",
             Self::Screenshot => "截图",
+            Self::ImageHost => "图床",
             Self::Record => "录屏",
             Self::Ocr => "文字识别",
             Self::Hotkeys => "热键",
@@ -83,6 +86,7 @@ impl SettingsTab {
         match self {
             Self::General => crate::ui::toolbar::draw_sliders,
             Self::Screenshot => crate::ui::toolbar::draw_viewfinder,
+            Self::ImageHost => crate::ui::toolbar::draw_host_upload,
             Self::Record => crate::ui::toolbar::draw_video,
             Self::Ocr => crate::ui::toolbar::draw_ocr,
             Self::Hotkeys => crate::ui::toolbar::draw_keyboard,
@@ -895,6 +899,7 @@ impl eframe::App for SettingsApp {
                         match tab {
                             SettingsTab::General => self.tab_general(ui),
                             SettingsTab::Screenshot => self.tab_screenshot(ui),
+                            SettingsTab::ImageHost => self.tab_image_host(ui),
                             SettingsTab::Record => self.tab_record(ui),
                             SettingsTab::Ocr => self.tab_ocr(ui),
                             SettingsTab::Hotkeys => self.tab_hotkeys(ui),
@@ -1303,6 +1308,102 @@ impl SettingsApp {
                         );
                     ui.end_row();
                 });
+        });
+    }
+
+    /// 图床设置（M20）：开关 + 图床选择 + 凭据 + 自定义适配器字段。
+    /// token 用密码框遮蔽（敏感凭据）；自定义字段只在 provider=custom 时
+    /// 展开，避免 sm.ms 用户被无关字段干扰。
+    fn tab_image_host(&mut self, ui: &mut egui::Ui) {
+        card(ui, "上传到图床", |ui| {
+            egui::Grid::new("image-host-grid")
+                .num_columns(2)
+                .spacing([12.0, 12.0])
+                .show(ui, |ui| {
+                    row_label(ui, "显示按钮");
+                    ui.checkbox(
+                        &mut self.cfg.image_host.show_button,
+                        "在截图工具栏显示「上传到图床」按钮",
+                    )
+                    .on_hover_text("关闭后工具栏不出现上传入口，也不发生任何网络请求");
+                    ui.end_row();
+
+                    row_label(ui, "图床");
+                    let providers = [("smms", "sm.ms"), ("custom", "自定义")];
+                    let current = providers
+                        .iter()
+                        .find(|(id, _)| *id == self.cfg.image_host.provider)
+                        .map(|(_, label)| *label)
+                        .unwrap_or("sm.ms");
+                    egui::ComboBox::from_id_salt("image-host-provider")
+                        .selected_text(current)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for (id, label) in providers {
+                                ui.selectable_value(
+                                    &mut self.cfg.image_host.provider,
+                                    id.to_string(),
+                                    label,
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text("内置 sm.ms；自定义可对接任意 multipart 图床 API");
+                    ui.end_row();
+
+                    row_label(ui, "Token");
+                    let w = (ui.available_width()).max(160.0);
+                    input_field(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.cfg.image_host.token).password(true),
+                        w,
+                    )
+                    .on_hover_text("API Token 只存本地 config.toml，不进日志/历史/URL");
+                    ui.end_row();
+                });
+
+            if !self.cfg.image_host.is_smms() {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("自定义适配器").color(text(ui)));
+                egui::Grid::new("image-host-custom-grid")
+                    .num_columns(2)
+                    .spacing([12.0, 12.0])
+                    .show(ui, |ui| {
+                        let w = (ui.available_width()).max(160.0);
+                        // 逐行写而非 (&mut String) 数组：for 会把可变引用
+                        // 退化成不可变，TextEdit::singleline 需要 &mut。
+                        let cfg = &mut self.cfg.image_host;
+                        let rows: &[(&str, &str)] = &[
+                            ("上传 URL", "https 开头的上传端点"),
+                            ("文件字段名", "multipart 文件字段名，如 file"),
+                            ("认证头名", "留空 = 不加认证头"),
+                            ("认证头值", "{token} 会替换为上面的 Token"),
+                            ("URL 的 JSON 路径", "如 data.url；留空 = 响应体即纯文本 URL"),
+                        ];
+                        for (i, (label, tip)) in rows.iter().enumerate() {
+                            row_label(ui, label);
+                            let value = match i {
+                                0 => &mut cfg.custom_url,
+                                1 => &mut cfg.custom_field,
+                                2 => &mut cfg.custom_auth_header,
+                                3 => &mut cfg.custom_auth_value,
+                                _ => &mut cfg.custom_url_json_path,
+                            };
+                            input_field(ui, egui::TextEdit::singleline(value), w)
+                                .on_hover_text(*tip);
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "⚠ 截图可能含敏感内容。点击工具栏按钮后会先弹确认框，确认才外发；\
+                     成功后把图片 URL 复制到剪贴板并记入历史。",
+                )
+                .color(muted(ui)),
+            );
         });
     }
 
@@ -2109,7 +2210,7 @@ mod tests {
                 tab.label()
             );
         }
-        assert_eq!(SettingsTab::ALL.len(), 6);
+        assert_eq!(SettingsTab::ALL.len(), 7);
         assert_eq!(SettingsTab::default(), SettingsTab::General);
     }
 

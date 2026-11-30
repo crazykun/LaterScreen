@@ -127,6 +127,17 @@ fn utc_civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m as u32, d as u32, h as u32, mi as u32, s as u32)
 }
 
+/// 把 RGBA 编码成 PNG 字节（不落盘，供图床上传 M20 用）。与 save_png 同
+/// 编码路径，只是输出目标从文件换成内存；扩展名/建目录逻辑与此处无关。
+pub fn encode_png_bytes(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(w, h, rgba.to_vec())
+        .ok_or_else(|| "invalid image buffer".to_string())?;
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
 /// 保存 PNG。无扩展名时补 `.png`；其他扩展名直接报错——
 /// `image::save` 按扩展名猜格式，RGBA→JPEG 之类的失败信息非常费解。
 /// 父目录不存在时自动创建（自定义保存目录首次使用）。

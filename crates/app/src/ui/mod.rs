@@ -210,6 +210,11 @@ pub struct SnipApp {
     upload_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 上传中条目的历史副本文件名（record_file 返回值，成功后回填 url）
     upload_filename: Option<String>,
+    /// 图床上传（M20）确认态：Some((图床名, 合成后的 RGBA, 宽, 高))。
+    /// 点图床按钮只合成选区并进入此态弹确认框，确认后才编码/发网络请求——
+    /// 截图常含敏感内容，绝不静默外发。None = 无待确认。存 RGBA（而非
+    /// 已编码 PNG）是为了确认后能同时用于上传和历史成品副本。
+    host_confirm: Option<(String, Vec<u8>, u32, u32)>,
     toast: Option<(String, f64)>,
     /// 复制/保存出错时置 false 阻止退出
     close_requested: bool,
@@ -359,6 +364,7 @@ impl SnipApp {
             scan_job: None,
             upload_job: None,
             upload_filename: None,
+            host_confirm: None,
             toast: None,
             close_requested: false,
             config,
@@ -594,6 +600,55 @@ impl SnipApp {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let r = crate::upload::run(&cmd, &saved);
+            let _ = tx.send(r);
+            repaint.request_repaint();
+        });
+        self.upload_job = Some(rx);
+        self.upload_filename = copy;
+        self.toast(ctx, "上传中…");
+    }
+
+    /// 图床上传（M20）第一步：点按钮只合成选区 RGBA 并进入确认态，**不编码
+    /// PNG、不发任何网络请求、不落盘**。截图常含敏感内容，外发前必须显式确认。
+    pub fn request_host_upload(&mut self, ctx: &egui::Context) {
+        if self.upload_job.is_some() || self.host_confirm.is_some() {
+            return; // 上传中 / 已有待确认，防连点
+        }
+        let Some((rgba, w, h)) = self.compose_for_export() else {
+            self.toast(ctx, "选区为空");
+            return;
+        };
+        let name = self.config.image_host.display_name().to_string();
+        self.host_confirm = Some((name, rgba, w, h));
+    }
+
+    /// 取消确认：丢弃待上传的合成图，不外发、不落盘。
+    pub fn cancel_host_upload(&mut self) {
+        self.host_confirm = None;
+    }
+
+    /// 确认后真正上传：编码 PNG + 入历史（内存副本，不在保存目录留文件）→
+    /// 后台线程发 HTTPS → 复用 [`poll_upload`] 的成功/失败链路（复制 URL
+    /// + 回填历史 + 退出）。config 在确认当刻取快照，线程持独立副本。
+    pub fn confirm_host_upload(&mut self, ctx: &egui::Context) {
+        let Some((_name, rgba, w, h)) = self.host_confirm.take() else {
+            return;
+        };
+        let png = match export::encode_png_bytes(&rgba, w, h) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast(ctx, format!("编码截图失败: {e}"));
+                return;
+            }
+        };
+        let cfg = self.config.image_host.clone();
+        let copy = history::record_rgba_named(&rgba, w, h, history::Kind::Shot, None);
+        self.remember_selection();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            // filename 只是图床侧展示名，固定值、不含隐私
+            let r = crate::image_host::upload(&cfg, &png, "lscreen.png");
             let _ = tx.send(r);
             repaint.request_repaint();
         });
@@ -839,6 +894,15 @@ impl SnipApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         if self.text_edit.is_some() {
+            return;
+        }
+        if self.host_confirm.is_some() {
+            // 图床确认框打开时只留 Esc（取消上传），屏蔽复制/保存等全局
+            // 快捷键，避免阅读确认提示时误触把整个截图窗口关掉。
+            let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if esc {
+                self.cancel_host_upload();
+            }
             return;
         }
         if self.results_panel.is_some() {
@@ -1341,6 +1405,47 @@ impl SnipApp {
             });
         ctx.request_repaint();
     }
+
+    /// 图床上传确认框（M20）：明确写出目标图床 + 敏感内容提示。截图常含
+    /// 隐私，外发第三方必须显式点「上传」；取消/Esc 都丢弃待上传合成图。
+    fn show_host_confirm(&mut self, ctx: &egui::Context) {
+        let Some((name, _, _, _)) = &self.host_confirm else {
+            return;
+        };
+        let name = name.clone();
+        let mut open = true;
+        let mut confirm = false;
+        egui::Window::new("上传到图床")
+            .collapsible(false)
+            .resizable(false)
+            .constrain(true)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label(format!("将把当前截图上传到 {}", name));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("截图可能含敏感内容，请确认后再上传。")
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.cancel_host_upload();
+                    }
+                    if ui.button("上传").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            self.confirm_host_upload(ctx);
+        } else if !open {
+            // 点窗口右上角关闭 = 取消
+            self.cancel_host_upload();
+        }
+    }
 }
 
 impl eframe::App for SnipApp {
@@ -1396,6 +1501,7 @@ impl eframe::App for SnipApp {
         }
         canvas::show_text_editor(self, &ctx);
         self.show_results(&ctx);
+        self.show_host_confirm(&ctx);
         self.show_toast(&ctx);
     }
 }

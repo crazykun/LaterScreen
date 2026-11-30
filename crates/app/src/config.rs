@@ -43,6 +43,84 @@ pub struct UploadConfig {
     pub command: Vec<String>,
 }
 
+/// 内置图床上传（M20）：在覆盖层工具栏加「上传到图床」按钮，把当前截图
+/// 经 HTTPS 发到用户选定的免费图床，成功后把图片 URL 复制到剪贴板。
+///
+/// 安全边界（截图常含敏感内容）：
+/// - `show_button` 默认 false、且必须配好 token 才显示按钮——零配置时
+///   工具栏不出现上传入口，也不会发生任何网络请求；
+/// - 每次点击先弹确认框，确认后才把字节发到第三方；
+/// - token 只存本地 config.toml，不进日志/不进历史/不随 URL 回填。
+///
+/// `provider` = "smms" / "custom"（未知值按 custom 处理，见 image_host）。
+/// custom 适配器用于对接任意兼容 multipart 的图床：请求 URL、文件字段名、
+/// 可选认证头、返回体里取 URL 的 JSON 路径（点分，如 "data.url"）。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct ImageHostConfig {
+    /// 工具栏显示「上传到图床」按钮；默认 false（未配置不显示）
+    pub show_button: bool,
+    /// 图床标识：smms / custom
+    pub provider: String,
+    /// API Token（sm.ms 为 Authorization 头值；custom 由 auth_header 决定用法）
+    pub token: String,
+    /// custom：上传端点 URL（必须 https）
+    pub custom_url: String,
+    /// custom：multipart 文件字段名（默认 "smfile"）
+    pub custom_field: String,
+    /// custom：认证头名（如 "Authorization"）；空 = 不加认证头
+    pub custom_auth_header: String,
+    /// custom：认证头值模板，`{token}` 占位符替换为 token（如 "Bearer {token}"）
+    pub custom_auth_value: String,
+    /// custom：返回 JSON 里图片 URL 的点分路径（如 "data.url"）；
+    /// 空 = 直接把响应体当纯文本 URL
+    pub custom_url_json_path: String,
+}
+
+impl Default for ImageHostConfig {
+    fn default() -> Self {
+        Self {
+            show_button: false,
+            provider: "smms".into(),
+            token: String::new(),
+            custom_url: String::new(),
+            custom_field: "smfile".into(),
+            custom_auth_header: "Authorization".into(),
+            custom_auth_value: "{token}".into(),
+            custom_url_json_path: "data.url".into(),
+        }
+    }
+}
+
+impl ImageHostConfig {
+    /// 是否具备可用配置：开关打开 + 凭据齐备。sm.ms 要 token；custom 要
+    /// https URL + 字段名。不满足时工具栏不显示按钮（避免点了才报错）。
+    pub fn usable(&self) -> bool {
+        if !self.show_button {
+            return false;
+        }
+        if self.is_smms() {
+            !self.token.trim().is_empty()
+        } else {
+            self.custom_url.trim().starts_with("https://") && !self.custom_field.trim().is_empty()
+        }
+    }
+
+    /// sm.ms 适配器（provider 缺省/大小写不敏感按 smms 处理）。
+    pub fn is_smms(&self) -> bool {
+        !self.provider.trim().eq_ignore_ascii_case("custom")
+    }
+
+    /// 面向确认弹窗的图床名（不泄露 token）。
+    pub fn display_name(&self) -> &str {
+        if self.is_smms() {
+            "sm.ms"
+        } else {
+            "自定义图床"
+        }
+    }
+}
+
 /// OCR 引擎偏好（M19）；未知/当前平台不支持的值归一化为自动，
 /// 不影响同一配置文件里的其它设置。实际环境变量优先级由 OCR crate 处理。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -138,6 +216,8 @@ pub struct Config {
     pub ocr: OcrConfig,
     /// 外部上传命令（M15）：缺省空 = 无上传能力，UI 不显示上传入口
     pub upload: UploadConfig,
+    /// 内置图床上传（M20）：缺省关闭、无凭据 = UI 不显示、不发网络请求
+    pub image_host: ImageHostConfig,
 }
 
 impl Default for Config {
@@ -168,6 +248,7 @@ impl Default for Config {
             hotkey_history: String::new(),
             ocr: OcrConfig::default(),
             upload: UploadConfig::default(),
+            image_host: ImageHostConfig::default(),
         }
     }
 }
@@ -506,12 +587,41 @@ mod tests {
         assert!(cfg("show_qr_buttons = false\n").show_scroll_button);
     }
 
+    /// 图床配置（M20）：老配置无 [image_host] 节 → 缺省（按钮关、无 token、
+    /// provider=smms），零配置绝不触发网络请求；字段可独立读写。
+    #[test]
+    fn image_host_defaults_off_for_old_configs() {
+        let c = cfg("");
+        let d = Config::default().image_host;
+        assert_eq!(c.image_host, d);
+        assert!(!c.image_host.show_button);
+        assert!(!c.image_host.usable());
+        assert!(c.image_host.is_smms());
+        let c = cfg("[image_host]\nshow_button = true\nprovider = \"custom\"\n\
+             token = \"tok\"\ncustom_url = \"https://img.example/up\"\n");
+        assert!(c.image_host.show_button);
+        assert!(!c.image_host.is_smms());
+        assert_eq!(c.image_host.token, "tok");
+        assert_eq!(c.image_host.custom_url, "https://img.example/up");
+        assert!(
+            c.image_host.usable(),
+            "custom + https URL + 默认字段名应可用"
+        );
+    }
+
     #[test]
     fn roundtrip() {
         let c = Config {
             save_dir: "/tmp/pics".into(),
             default_tool: "arrow".into(),
             record_format: "mp4".into(),
+            image_host: ImageHostConfig {
+                show_button: true,
+                token: "secret".into(),
+                provider: "custom".into(),
+                custom_url: "https://img.example/up".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let text = toml::to_string_pretty(&c).unwrap();
