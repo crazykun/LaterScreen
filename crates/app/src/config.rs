@@ -107,6 +107,8 @@ pub struct Config {
     pub copy_auto_exit: bool,
     /// 保存文件后打开所在目录
     pub open_dir_after_save: bool,
+    /// 截图覆盖层工具栏显示「长截图」按钮（点击把当前选区转交滚动截图）
+    pub show_scroll_button: bool,
     /// 截图历史保留条数（1-50，默认 10）；超限裁最旧
     pub history_max: usize,
     /// 历史面板里点击缩略图复制成功后自动关闭面板
@@ -148,6 +150,7 @@ impl Default for Config {
             default_selection: "window".to_string(),
             copy_auto_exit: true,
             open_dir_after_save: false,
+            show_scroll_button: true,
             history_max: 10,
             history_close_after_copy: false,
             record_format: "gif".to_string(),

@@ -705,6 +705,49 @@ impl SnipApp {
         }
     }
 
+    /// 把当前选区转交滚动截图（2026-11-28 用户需求）：关闭本覆盖层，以
+    /// 选区绝对坐标 spawn `lscreen scroll --region`——滚动截图会重新采集
+    /// 该区域并自动滚动拼接，无须先截一张再转。
+    ///
+    /// 转交必须走独立进程：本覆盖层已消耗自己的事件循环额度（macOS 同
+    /// 进程跑不了第二个事件循环，与 pick/record 的转交同理由）；且
+    /// `--region` 路径不抢 Overlay 单例锁（交互框选路径才抢），不必等本
+    /// 进程退出。spawn 在关窗前发出：滚动截图 armed 状态窗启动的几百毫
+    /// 秒里覆盖层正在淡出，互不挡路。
+    pub fn handoff_to_scroll(&mut self, ctx: &egui::Context) {
+        if self.region.width() <= 0.0 || self.region.height() <= 0.0 {
+            self.toast(ctx, "选区为空");
+            return;
+        }
+        let (ox, oy) = self.shot.origin;
+        let region = format!(
+            "{},{},{},{}",
+            ox + self.region.min.x as i32,
+            oy + self.region.min.y as i32,
+            self.region.width() as u32,
+            self.region.height() as u32
+        );
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.toast(ctx, format!("无法定位自身可执行文件: {e}"));
+                return;
+            }
+        };
+        match std::process::Command::new(exe)
+            .args(["scroll", "--region", &region])
+            .spawn()
+        {
+            // 子进程独立长跑（armed 状态窗等用户确认开始），本进程即将退
+            // 出，退出后由 init 收养，无需 wait 回收
+            Ok(_) => {
+                self.remember_selection();
+                self.request_close(ctx);
+            }
+            Err(e) => self.toast(ctx, format!("启动滚动截图失败: {e}")),
+        }
+    }
+
     pub fn request_close(&mut self, ctx: &egui::Context) {
         // 交付淡出：整窗 set_opacity 1→0（约 120ms）后真正关窗，避免全屏
         // 遮罩+标注瞬间消失的闪动。无原生句柄的平台退回立即关窗

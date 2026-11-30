@@ -1118,6 +1118,11 @@ impl SettingsApp {
                 &mut self.cfg.history_close_after_copy,
                 "历史面板点击复制后自动关闭",
             );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.show_scroll_button,
+                "工具栏显示「长截图」按钮（把当前选区转给滚动截图）",
+            );
         });
     }
 

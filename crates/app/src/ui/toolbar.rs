@@ -16,10 +16,11 @@ pub(crate) const BTN: f32 = 24.0;
 /// 宽屏工具栏的目标宽度，用于位置夹取与单/双行布局判定；实际宽度仍受
 /// 窗口可用宽度限制。两种形态的单行需求不同（离屏实测，最坏布局 =
 /// 文本工具加已配置上传，见 tests::bar_width_consts_cover_measured_single_row）：
-/// 覆盖层模式带尺寸编辑最坏 765pt、预览标注窗（无尺寸编辑）最坏 662pt。
-/// 760 是旧值——v0.13 加入新按钮后 760 < 765，出现「判定单行却放不下」
-/// 的溢出（用户反馈「工具栏换行了」的根因之一）。
-const BAR_W: f32 = 780.0;
+/// 覆盖层模式带尺寸编辑最坏 791pt（v0.15.5 加「长截图」按钮后 780 <
+/// 791.3）、预览标注窗（无尺寸编辑）最坏 662pt。760 是旧值——v0.13
+/// 加入新按钮后 760 < 765，出现「判定单行却放不下」的溢出（用户反馈
+/// 「工具栏换行了」的根因之一）。
+const BAR_W: f32 = 800.0;
 /// 预览标注窗的单行判定阈值：无尺寸编辑一行，控件少一截（实测 662pt）。
 const PREVIEW_BAR_W: f32 = 680.0;
 /// 标注窗（滚动预览 / `annotate` 子命令 / Wayland 标注窗）的宽度下限 =
@@ -31,9 +32,16 @@ pub(crate) const MIN_SINGLE_ROW_WINDOW_W: f32 = 720.0;
 /// 行——第一行编辑控件自然折行，第二行固定放交付动作（保存/上传/贴图/
 /// 识别/生成/退出/复制），再窄也只增加行数，**任何动作都不收进二级菜
 /// 单**（2026-09-29 用户反馈：文字菜单与图标工具栏割裂、竖排展开遮挡
-/// 操作）。`preview` = 标注窗形态，阈值用 [`PREVIEW_BAR_W`]（无尺寸编辑）。
-fn single_row(available_width: f32, preview: bool) -> bool {
-    available_width >= if preview { PREVIEW_BAR_W } else { BAR_W }
+/// 操作）。`preview` = 标注窗形态，阈值用 [`PREVIEW_BAR_W`]（无尺寸编辑）；
+/// 长截图按钮被配置隐藏时覆盖层阈值减去一枚按钮（BTN + 间距），避免
+/// 「按钮没了却仍判双行」。
+fn single_row(available_width: f32, preview: bool, scroll_btn: bool) -> bool {
+    let need = if preview {
+        PREVIEW_BAR_W
+    } else {
+        BAR_W - if scroll_btn { 0.0 } else { BTN + 2.0 }
+    };
+    available_width >= need
 }
 
 const TOOLS: &[(Tool, &str)] = &[
@@ -74,7 +82,8 @@ pub fn show(app: &mut SnipApp, ctx: &egui::Context) {
     // 窄屏分两行，行数还会随折行增加；提前为工具栏预留高度，避免贴屏底被裁。
     // Record（录屏/滚动截图框选）的调整阶段恒为单行精简条，与宽屏同高
     let record_adjust = app.mode == super::Mode::Record;
-    let bar_height = if record_adjust || single_row(available_width, app.preview) {
+    let scroll_btn = !app.preview && app.config.show_scroll_button;
+    let bar_height = if record_adjust || single_row(available_width, app.preview, scroll_btn) {
         40.0
     } else if available_width < 320.0 {
         136.0
@@ -192,7 +201,7 @@ pub(crate) const DOCKED_H: f32 = 80.0;
 
 pub(crate) fn docked_height(available_width: f32) -> f32 {
     // 停靠条只在滚动标注窗（preview 形态）出现，阈值恒取预览版
-    if single_row((available_width - DOCKED_PAD_X).max(0.0), true) {
+    if single_row((available_width - DOCKED_PAD_X).max(0.0), true, false) {
         DOCKED_SINGLE_H
     } else {
         DOCKED_H
@@ -494,7 +503,8 @@ pub(crate) fn window_chrome(ui: &mut egui::Ui, id_seed: &str, title: &str) -> bo
 /// 交付动作固定一行（动作全为图标，折行时仍可全部展示）。
 fn bar_contents(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.spacing_mut().item_spacing.x = 2.0;
-    if single_row(ui.available_width(), app.preview) {
+    let scroll_btn = !app.preview && app.config.show_scroll_button;
+    if single_row(ui.available_width(), app.preview, scroll_btn) {
         ui.horizontal(|ui| {
             editing_controls(app, ui);
             ui.separator();
@@ -599,6 +609,19 @@ fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     if action_button(ui, true, "贴图：把选区钉在屏幕上 (Ctrl+P)", draw_pin) {
         app.pin_and_exit(ctx);
+    }
+    // 长截图（2026-11-28 用户需求）：当前选区转交滚动截图；配置可关。
+    // 预览模式（滚动标注窗）本身就是滚动截图的下游，不再提供
+    if !app.preview
+        && app.config.show_scroll_button
+        && action_button(
+            ui,
+            true,
+            "长截图：把当前选区转给滚动截图 (自动滚动拼接)",
+            draw_scroll,
+        )
+    {
+        app.handoff_to_scroll(ctx);
     }
     if action_button(ui, true, "识别选区内的二维码", draw_qr) {
         app.scan_qr(ctx);
@@ -1174,6 +1197,33 @@ fn draw_qr_gen(p: &egui::Painter, r: Rect, c: Color32) {
     p.line_segment([Pos2::new(cx, cy - s), Pos2::new(cx, cy + s)], plus);
 }
 
+/// 长截图（转滚动截图）图标：竖长选框 + 向下箭头穿出——「往下滚着截
+/// 成长图」。箭头尾段用点状虚线（滚动进行中，内容在增加）。
+pub(crate) fn draw_scroll(p: &egui::Painter, r: Rect, c: Color32) {
+    let s = Stroke::new(1.4, c);
+    let w = r.width();
+    let h = r.height();
+    // 竖长选框：四角括号（与截图选框同意象），比整框更贴「选区」
+    let bw = w * 0.42;
+    let bh = h * 0.30;
+    let cx = r.center().x;
+    let top = r.min.y + h * 0.04;
+    let corner = |x0: f32, y0: f32, sx: f32, sy: f32| {
+        let seg = Stroke::new(1.4, c);
+        p.line_segment([Pos2::new(x0 + sx * bw, y0), Pos2::new(x0, y0)], seg);
+        p.line_segment([Pos2::new(x0, y0), Pos2::new(x0, y0 + sy * bh)], seg);
+    };
+    corner(cx - bw / 2.0, top, 1.0, 1.0);
+    corner(cx + bw / 2.0, top, -1.0, 1.0);
+    // 向下箭头：竖干在选框中线，翼在框内，尖端探出框下缘
+    let shaft_top = top + bh * 0.55;
+    let tip = top + h * 0.78;
+    p.line_segment([Pos2::new(cx, shaft_top), Pos2::new(cx, tip)], s);
+    for dx in [-w * 0.14, w * 0.14] {
+        p.line_segment([Pos2::new(cx + dx, tip - w * 0.14), Pos2::new(cx, tip)], s);
+    }
+}
+
 pub(crate) fn draw_ocr(p: &egui::Painter, r: Rect, c: Color32) {
     // 字号收小 + 光学下移：原 0.9 倍高锚在 0.38h，A 的墨水顶出按钮框
     // （用户反馈「顶着上面、显大」2026-11-18）；下划线保持在底部
@@ -1379,11 +1429,15 @@ mod tests {
     /// 预览窗仍是单行。
     #[test]
     fn row_layout_switches_at_bar_width() {
-        assert!(single_row(1200.0, false), "宽屏应单行");
-        assert!(!single_row(620.0, false), "中窄窗口应折行两行");
-        assert!(!single_row(260.0, false), "极窄窗口应折行两行");
-        assert!(single_row(700.0, true), "预览窗 700pt 应单行");
-        assert!(!single_row(620.0, true), "预览窗 620pt 应折行两行");
+        assert!(single_row(1200.0, false, true), "宽屏应单行");
+        assert!(!single_row(620.0, false, true), "中窄窗口应折行两行");
+        assert!(!single_row(260.0, false, true), "极窄窗口应折行两行");
+        assert!(single_row(700.0, true, false), "预览窗 700pt 应单行");
+        assert!(!single_row(620.0, true, false), "预览窗 620pt 应折行两行");
+        // 长截图按钮隐藏时覆盖层阈值减一枚按钮：760pt 在显示按钮时双行、
+        // 隐藏后单行（BAR_W 800 − BTN 24 − 间距 2 = 774）
+        assert!(!single_row(760.0, false, true), "按钮显示时 760pt 应双行");
+        assert!(single_row(780.0, false, false), "按钮隐藏后 780pt 应单行");
     }
 
     /// 离屏 egui 布局一次标注工具栏，返回 Frame::popup 外框实测宽度。
