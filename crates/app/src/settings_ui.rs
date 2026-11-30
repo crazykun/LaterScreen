@@ -1093,24 +1093,28 @@ impl SettingsApp {
                 "随文件名模板实时更新；支持 {YYYYMMDD} {HHMMSS} {YYYY} {MM} {DD} {HH} {MI} {SS}",
             );
             ui.add_space(6.0);
-            ui.checkbox(&mut self.cfg.open_dir_after_save, "保存后自动打开所在目录");
-            ui.add_space(4.0);
-            // 「打开目录」独立成行：原先和复选框挤在一行，容易误触旁边的勾选
-            // 必须用 link：Label（ui.small）默认 Sense::hover，clicked() 永远不触发
-            if ui
-                .link(egui::RichText::new("打开目录").color(accent_text(ui)))
-                .on_hover_text("调用系统文件管理器打开当前保存目录")
-                .clicked()
-            {
-                // 面板内存中的目录（未保存的编辑也生效）；未设置或不存在
-                // 则退回默认目录（~/Pictures 或家目录）
-                let dir = self
-                    .cfg
-                    .save_dir_override()
-                    .filter(|p| p.is_dir())
-                    .unwrap_or_else(export::default_dir);
-                export::open_in_file_manager(&dir);
-            }
+            // 「打开目录」与「保存后自动打开所在目录」同一行（2026-11-30 用户
+            // 需求）：两者都是「打开目录」语义，放一起更紧凑。中间留足间距，
+            // 避免早期「挤在一行容易误触勾选」的问题。link 而非 Label——
+            // 后者默认 Sense::hover，clicked() 永远不触发。
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.cfg.open_dir_after_save, "保存后自动打开所在目录");
+                ui.add_space(12.0);
+                if ui
+                    .link(egui::RichText::new("打开目录").color(accent_text(ui)))
+                    .on_hover_text("调用系统文件管理器打开当前保存目录")
+                    .clicked()
+                {
+                    // 面板内存中的目录（未保存的编辑也生效）；未设置或不存在
+                    // 则退回默认目录（~/Pictures 或家目录）
+                    let dir = self
+                        .cfg
+                        .save_dir_override()
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(export::default_dir);
+                    export::open_in_file_manager(&dir);
+                }
+            });
             ui.add_space(6.0);
             ui.checkbox(&mut self.cfg.copy_auto_exit, "复制到剪贴板后自动退出");
             ui.add_space(4.0);
