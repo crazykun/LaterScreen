@@ -1408,6 +1408,12 @@ impl SnipApp {
 
     /// 图床上传确认框（M20）：明确写出目标图床 + 敏感内容提示。截图常含
     /// 隐私，外发第三方必须显式点「上传」；取消/Esc 都丢弃待上传合成图。
+    ///
+    /// 层级与位置（2026-12-01 真机反馈「点不住，按钮被工具栏压住」）：
+    /// 工具栏是 `Area::order(Foreground)`，普通 `Window` 默认 `Middle` 会被
+    /// 它盖住，取消/上传点不到。故确认框用 `Tooltip`（> Foreground，跨层
+    /// 稳定置顶，`allow_interaction` 真、按钮可点），并锚到屏幕上中部、
+    /// 关掉拖动，物理上也远离贴底的工具栏。
     fn show_host_confirm(&mut self, ctx: &egui::Context) {
         let Some((name, _, _, _)) = &self.host_confirm else {
             return;
@@ -1416,10 +1422,12 @@ impl SnipApp {
         let mut open = true;
         let mut confirm = false;
         egui::Window::new("上传到图床")
+            .order(egui::Order::Tooltip)
             .collapsible(false)
             .resizable(false)
+            .movable(false)
             .constrain(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_min_width(300.0);
