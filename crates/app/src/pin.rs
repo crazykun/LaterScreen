@@ -561,8 +561,9 @@ pub struct PinLaunch {
     /// 所在屏可摆放区逻辑尺寸（[`usable_screen`] 的结果）；旋转/翻转重
     /// 适配用，None = 查不到所在屏
     pub usable: Option<Vec2>,
-    /// 来自覆盖层「上传到图床」按钮（M21）：启动后 toast 引导用户点贴图
-    /// 工具栏的上传图标完成外发；上传动作在贴图界面发起，贴图不自动传
+    /// 来自覆盖层「上传到图床」按钮（M21）：贴图窗口启动即进入上传确认
+    /// 态（首帧弹出确认框），确认后由贴图直接外发；上传动作在贴图界面
+    /// 发起，贴图不自动传
     pub upload_host: bool,
 }
 
@@ -615,6 +616,16 @@ impl PinApp {
             }
             Err(msg) => OcrPanel::Failed { msg },
         });
+        // M21：来自覆盖层上传按钮 → 启动即进确认态，首帧就把确认框
+        // 弹出来（用户点「上传」就该直接看到确认框，不必再点贴图工具栏
+        // 的按钮）。图床不可用时不进确认态，改由首帧 toast 提示去配置。
+        // 先算再进结构体：host_confirm 的初值要读 image_host，而字段本身
+        // 也要 move 进去，不能在字面量里引用已 move 的值。
+        let host_confirm = if upload_host && image_host.usable() {
+            Some(image_host.display_name().to_string())
+        } else {
+            None
+        };
         Self {
             rgba,
             w,
@@ -651,7 +662,7 @@ impl PinApp {
             upload_job: None,
             upload_filename: None,
             image_host,
-            host_confirm: None,
+            host_confirm,
             upload_host_hint: upload_host,
             bare: false,
             panel_open: ocr.is_some(),
@@ -1892,11 +1903,14 @@ impl eframe::App for PinApp {
         let ctx = ui.ctx().clone();
         // 建窗期置顶补发（with_always_on_top 在部分 WM 不落地，见方法注释）
         self.ping_window_level(&ctx);
-        // 转贴图引导（M21）：来自覆盖层上传按钮时，首帧提示下一步动作
+        // 转贴图引导（M21）：来自覆盖层上传按钮时，确认框已由 new() 直接
+        // 进入确认态（首帧弹出）；这里补一句操作提示或缺配置提醒
         if self.upload_host_hint {
             self.upload_host_hint = false;
-            if self.image_host.usable() {
-                self.toast(&ctx, "已转贴图：点工具栏上传图标上传到图床");
+            if self.host_confirm.is_some() {
+                self.toast(&ctx, "确认后上传到图床（Esc 取消）");
+            } else {
+                self.toast(&ctx, "未配置图床：设置里填 token 并开启按钮后可用");
             }
         }
         let full = ui.max_rect();

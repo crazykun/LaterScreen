@@ -638,8 +638,9 @@ fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.upload_and_exit(ctx);
         }
     }
-    // 上传到图床（M20）：仅在配置开关打开 + 凭据齐备时显示（usable()）。
-    // 点击先进确认态，确认后才外发；上传中与外部命令上传共用 upload_job
+    // 上传到图床（M20→M21）：仅在配置开关打开 + 凭据齐备时显示（usable()）。
+    // M21 起点击 = **转贴图**，贴图窗口启动即弹出上传确认框（由贴图界面
+    // 发起上传），覆盖层不直接外发。上传中与外部命令上传共用 upload_job
     // 禁用态，避免两条上传链路并发。
     if app.config.image_host.usable() {
         let busy = app.upload_job.is_some();
@@ -647,7 +648,7 @@ fn delivery_actions(app: &mut SnipApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         let tip = if busy {
             "上传中…".to_string()
         } else {
-            format!("上传到 {name}：把当前截图发出，图片 URL 自动复制")
+            format!("上传到 {name}：转贴图并弹出确认框，确认后发出")
         };
         if action_button(ui, !busy, &tip, draw_host_upload) {
             app.request_host_upload(ctx);
