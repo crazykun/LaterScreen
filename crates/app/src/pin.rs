@@ -41,6 +41,18 @@ const PIXEL_GRID_MIN: f32 = 8.0;
 const HANDLE_PX: f32 = 8.0;
 /// 缩放指示条/工具条的显示时长（秒）
 const TOAST_SECS: f64 = 1.6;
+/// 失败 toast 停留时长（秒）：失败文案常带服务端原因（如图床返回的
+/// token 无效/文件过大），1.6s 根本来不及读（2026-12-02 用户反馈
+/// 「上传失败的 toast 不太明显」）。
+const ERROR_TOAST_SECS: f64 = 5.0;
+
+/// toast 级别：Info = 普通提示（短、半透明底）；Error = 失败（长、红底
+/// 白字、锚顶部居中更醒目）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Error,
+}
 /// 底部工具条条带高度：窗口高 = 图像显示高 + 2*PAD + BAR_H，按钮在
 /// 图像外侧，不遮挡贴图内容（与截图覆盖层「工具栏在选区下方」同布局）
 pub const BAR_H: f32 = 34.0;
@@ -423,7 +435,9 @@ pub struct PinApp {
     /// 旋转/翻转重适配用。None = 查不到所在屏，旋转后不重适配
     usable: Option<Vec2>,
     texture: Option<egui::TextureHandle>,
-    toast: Option<(String, f64)>,
+    /// 底部提示条：(文案, 截止时刻, 级别)。级别决定样式与时长——失败用
+    /// Error（红底白字、停留 5s、锚顶部），普通用 Info（1.6s 半透明底）
+    toast: Option<(String, f64, ToastKind)>,
     /// 手动拖拽状态。不用 ViewportCommand::StartDrag：它走 WM 交互式移动
     /// （_NET_WM_MOVERESIZE），spawn 后未激活的窗口第一次按下会被 WM 拿去做
     /// 焦点转移，请求被忽略，表现为「第一次总是拖不住」。
@@ -675,7 +689,7 @@ impl PinApp {
     fn do_copy(&mut self, ctx: &egui::Context) {
         match export::copy_to_clipboard(&self.rgba, self.w, self.h) {
             Ok(()) => self.toast(ctx, "已复制"),
-            Err(e) => self.toast(ctx, format!("复制失败: {e}")),
+            Err(e) => self.error_toast(ctx, format!("复制失败: {e}")),
         }
     }
 
@@ -687,7 +701,7 @@ impl PinApp {
                 history::record_file(&p, history::Kind::Pin, self.source.as_deref());
                 self.toast(ctx, format!("已保存 {}", p.display()));
             }
-            Err(e) => self.toast(ctx, format!("保存失败: {e}")),
+            Err(e) => self.error_toast(ctx, format!("保存失败: {e}")),
         }
     }
 
@@ -696,12 +710,12 @@ impl PinApp {
     /// 交付是另一份产物，不回写已存在的贴图。
     fn do_edit(&mut self, ctx: &egui::Context) {
         let Some(img) = image::RgbaImage::from_raw(self.w, self.h, self.rgba.clone()) else {
-            self.toast(ctx, "贴图数据异常");
+            self.error_toast(ctx, "贴图数据异常");
             return;
         };
         let mut png = Vec::new();
         if let Err(e) = img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png) {
-            self.toast(ctx, format!("编码 PNG 失败: {e}"));
+            self.error_toast(ctx, format!("编码 PNG 失败: {e}"));
             return;
         }
         // 带上当前落点与缩放：标注窗里点 OCR 后，「贴图+识别结果面板」
@@ -743,7 +757,7 @@ impl PinApp {
         let png = match export::encode_png_bytes(&self.rgba, self.w, self.h) {
             Ok(b) => b,
             Err(e) => {
-                self.toast(ctx, format!("编码贴图失败: {e}"));
+                self.error_toast(ctx, format!("编码贴图失败: {e}"));
                 return;
             }
         };
@@ -828,7 +842,7 @@ impl PinApp {
         let saved = match export::save_png_unique(&self.rgba, self.w, self.h, &path) {
             Ok(p) => p,
             Err(e) => {
-                self.toast(ctx, format!("保存失败: {e}"));
+                self.error_toast(ctx, format!("保存失败: {e}"));
                 return;
             }
         };
@@ -857,20 +871,21 @@ impl PinApp {
                 }
                 match export::copy_text_to_clipboard(&url) {
                     Ok(()) => self.toast(ctx, "已上传，链接已复制"),
-                    // URL 不丢：直接进 toast 展示（贴图无结果面板可复用）
-                    Err(e) => self.toast(ctx, format!("已上传（复制失败 {e}）：{url}")),
+                    // URL 不丢：直接进 toast 展示（贴图无结果面板可复用）。
+                    // 属半失败（上传成功但没进剪贴板）→ 走 Error 级醒目样式
+                    Err(e) => self.error_toast(ctx, format!("已上传（复制失败 {e}）：{url}")),
                 }
             }
             Ok(Err(e)) => {
                 self.upload_job = None;
                 self.upload_filename = None;
-                self.toast(ctx, format!("上传失败: {e}"));
+                self.error_toast(ctx, format!("上传失败: {e}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.upload_job = None;
                 self.upload_filename = None;
-                self.toast(ctx, "上传线程异常退出");
+                self.error_toast(ctx, "上传线程异常退出");
             }
         }
     }
@@ -1086,7 +1101,7 @@ impl PinApp {
             return;
         }
         if let Err(e) = n.set_click_through(through, None) {
-            self.toast(ctx, format!("点击穿透设置失败: {e}"));
+            self.error_toast(ctx, format!("点击穿透设置失败: {e}"));
             return;
         }
         self.through = through;
@@ -1125,7 +1140,7 @@ impl PinApp {
                 true
             }
             Err(e) => {
-                self.toast(ctx, format!("点击穿透设置失败: {e}"));
+                self.error_toast(ctx, format!("点击穿透设置失败: {e}"));
                 false
             }
         }
@@ -1377,7 +1392,22 @@ impl PinApp {
     }
 
     fn toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), ctx.input(|i| i.time) + TOAST_SECS));
+        self.toast = Some((
+            msg.into(),
+            ctx.input(|i| i.time) + TOAST_SECS,
+            ToastKind::Info,
+        ));
+    }
+
+    /// 失败提示：红底白字、停留更久、锚顶部居中（2026-12-02 用户反馈
+    /// 「上传失败的 toast 不太明显」——原 1.6s 半透明黑底，深色贴图上几乎
+    /// 看不见、也来不及读）。
+    fn error_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
+        self.toast = Some((
+            msg.into(),
+            ctx.input(|i| i.time) + ERROR_TOAST_SECS,
+            ToastKind::Error,
+        ));
     }
 
     /// 滚轮缩放：与 set_zoom 同语义——框不动，只有框内图像以中心为锚
@@ -1871,25 +1901,59 @@ impl PinApp {
     }
 
     fn show_toast(&mut self, ctx: &egui::Context) {
-        let Some((msg, until)) = self.toast.clone() else {
+        let Some((msg, until, kind)) = self.toast.clone() else {
             return;
         };
         if ctx.input(|i| i.time) > until {
             self.toast = None;
             return;
         }
+        let error = kind == ToastKind::Error;
         egui::Area::new(egui::Id::new("pin-toast"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -(BAR_H + 10.0)))
+            // 失败锚窗口顶部（醒目、远离底部条带）；普通仍贴工具条上方
+            .anchor(
+                if error {
+                    egui::Align2::CENTER_TOP
+                } else {
+                    egui::Align2::CENTER_BOTTOM
+                },
+                if error {
+                    egui::vec2(0.0, 8.0)
+                } else {
+                    egui::vec2(0.0, -(BAR_H + 10.0))
+                },
+            )
             .movable(false)
             .show(ctx, |ui| {
+                if error {
+                    // 失败文案可能较长（服务端原因），允许换行并限宽，避免
+                    // 超出窄贴图被裁掉
+                    ui.set_max_width(300.0);
+                }
                 egui::Frame::popup(ui.style())
-                    .fill(Color32::from_black_alpha(200))
+                    .fill(if error {
+                        // 深红实底 + 白字：对比度 5.04:1（AA），沿用既有令牌
+                        // theme::ACCENT_FILL / ACCENT_ON_TEXT（不硬编码 RGB）
+                        crate::theme::ACCENT_FILL
+                    } else {
+                        Color32::from_black_alpha(200)
+                    })
                     .show(ui, |ui| {
-                        // 不换行：窄贴图里 "+150%" 会被折成两行
+                        let text = egui::RichText::new(msg).color(if error {
+                            crate::theme::ACCENT_ON_TEXT
+                        } else {
+                            Color32::WHITE
+                        });
                         ui.add(
-                            egui::Label::new(egui::RichText::new(msg).color(Color32::WHITE))
-                                .wrap_mode(egui::TextWrapMode::Extend)
+                            egui::Label::new(text)
+                                // 普通提示不换行（窄贴图里 "+150%" 会被折成两行）；
+                                // 失败文案允许换行，否则关键原因被裁
+                                .wrap_mode(if error {
+                                    egui::TextWrapMode::Wrap
+                                } else {
+                                    egui::TextWrapMode::Extend
+                                })
                                 .selectable(false),
                         );
                     });
