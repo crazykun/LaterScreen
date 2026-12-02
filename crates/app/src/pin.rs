@@ -54,10 +54,11 @@ pub const PANEL_W: f32 = 300.0;
 /// 窗口逻辑宽低于它时按此值钳制下限——**穿透开关是工具条上的图标**，
 /// 窗口被图片宽度拖到极窄（如 40px 小图）时若不保底，穿透按钮会被挤出
 /// 条带，穿透开后无处可点恢复（2026-09-29 用户反馈的真实死锁）。
-/// 窗口宽度下限 = 完整工具条宽（无上传 11 组 ≈354pt、有上传 ≈380pt 含
-/// 边距——「识别文字」按钮加入后按 384 保底），窄图也要放得下全部
-/// 按钮（穿透可恢复的死锁防线），见 window_size_at/show_toolbar。
-pub const MIN_TOOLBAR_W: f32 = 410.0;
+/// 窗口宽度下限 = 完整工具条宽（无上传 11 组 ≈354pt、有上传 ≈380pt、
+/// 图床再 +26≈406 含边距——「识别文字」按钮加入后按 384 保底，图床按钮
+/// (M21) 加入后按 410 保底），窄图也要放得下全部按钮（穿透可恢复的
+/// 死锁防线），见 window_size_at/show_toolbar。
+pub const MIN_TOOLBAR_W: f32 = 436.0;
 /// 极小贴图的窗口最小高：条带 34 + 上下内边距 20 + 图像区 96。初始放大
 /// 到该高度，工具条与图像都可见可操作（与 PANEL_MIN_H 同量级）。
 const MIN_WINDOW_H: f32 = 150.0;
@@ -352,6 +353,8 @@ enum ToolbarAction {
     ZoomReset,
     ZoomIn,
     Upload,
+    /// 上传到图床（M21）：配置可用时显示；确认后由贴图直接外发
+    UploadHost,
     /// 在独立标注窗中打开当前贴图（同滚动截图预览链路）
     Edit,
     /// 纯图模式：只显示图片（隐藏边框/工具条/面板），鼠标移入浮出工具条
@@ -480,6 +483,13 @@ pub struct PinApp {
     upload_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 上传条目的历史副本文件名（record_file 返回值，成功后回填 url）
     upload_filename: Option<String>,
+    /// 图床配置（M21）：启动时从配置读一次；usable() 才显示上传按钮
+    image_host: crate::config::ImageHostConfig,
+    /// 图床上传确认态（M21）：Some(图床名) = 待确认，确认/取消都清空。
+    /// 贴图像素直接取 self.rgba/w/h，无需另存
+    host_confirm: Option<String>,
+    /// 启动引导（`--upload-host`，来自覆盖层上传按钮）：首帧 toast 一次
+    upload_host_hint: bool,
     /// 纯图模式：只显示图片（隐藏边框/工具条/面板），鼠标移入浮出工具条。
     /// 窗口尺寸 = 图像当前显示尺寸（base × zoom），面板状态保留但不显示
     bare: bool,
@@ -551,6 +561,9 @@ pub struct PinLaunch {
     /// 所在屏可摆放区逻辑尺寸（[`usable_screen`] 的结果）；旋转/翻转重
     /// 适配用，None = 查不到所在屏
     pub usable: Option<Vec2>,
+    /// 来自覆盖层「上传到图床」按钮（M21）：启动后 toast 引导用户点贴图
+    /// 工具栏的上传图标完成外发；上传动作在贴图界面发起，贴图不自动传
+    pub upload_host: bool,
 }
 
 impl PinApp {
@@ -567,6 +580,7 @@ impl PinApp {
             initial_zoom,
             frame_display,
             usable,
+            upload_host,
         } = launch;
         crate::apply_window_class(cc);
         // 贴图是独立进程，必须自己挂中文字体，否则按钮/菜单/toast 的中文
@@ -587,9 +601,10 @@ impl PinApp {
         };
         // 吞掉启动前残留的广播命令：新贴图不该响应「上一轮」穿透切换
         let ctl_seen = read_ctl().map(|(_, n)| n).unwrap_or(0);
-        let upload_cmd = crate::config::Config::load()
-            .upload_command()
-            .map(|c| c.to_vec());
+        // 配置只读一次盘：M15 上传命令 + M21 图床配置同源
+        let loaded = crate::config::Config::load();
+        let upload_cmd = loaded.upload_command().map(|c| c.to_vec());
+        let image_host = loaded.image_host.clone();
         let ocr = ocr_seed.map(|r| match r {
             // 种子全文统一由本进程复制一次：交付链路父进程已复制过（同
             // 内容幂等无害），手动 CLI `--ocr-text` 则由此补上真实复制——
@@ -635,6 +650,9 @@ impl PinApp {
             upload_cmd,
             upload_job: None,
             upload_filename: None,
+            image_host,
+            host_confirm: None,
+            upload_host_hint: upload_host,
             bare: false,
             panel_open: ocr.is_some(),
             panel_anim: 0.0,
@@ -686,6 +704,96 @@ impl PinApp {
                 self.do_close(ctx);
             }
             Err(e) => self.toast(ctx, e),
+        }
+    }
+
+    /// 图床上传第一步（M21）：进确认态。只记图床名，贴图像素直接取
+    /// self.rgba/w/h；确认前不编码、不联网、不落盘。
+    fn ask_upload_host(&mut self, _ctx: &egui::Context) {
+        if self.upload_job.is_some() || self.host_confirm.is_some() {
+            return; // 上传中 / 已有待确认，防连点
+        }
+        self.host_confirm = Some(self.image_host.display_name().to_string());
+    }
+
+    /// 确认后真正上传：编码 PNG + 入历史（内存副本，不在保存目录留文件，
+    /// 与覆盖层贴图「本体不落盘」语义一致）→ 后台线程发 HTTPS → 复用
+    /// [`Self::poll_upload`] 的成功/失败链路（复制 URL + 回填历史；贴图
+    /// 保留不关窗，成功后仍可继续标注/复制）。
+    fn confirm_host_upload(&mut self, ctx: &egui::Context) {
+        let Some(_name) = self.host_confirm.take() else {
+            return;
+        };
+        let png = match export::encode_png_bytes(&self.rgba, self.w, self.h) {
+            Ok(b) => b,
+            Err(e) => {
+                self.toast(ctx, format!("编码贴图失败: {e}"));
+                return;
+            }
+        };
+        let cfg = self.image_host.clone();
+        let copy = history::record_rgba_named(
+            &self.rgba,
+            self.w,
+            self.h,
+            history::Kind::Pin,
+            self.source.as_deref(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            // filename 只是图床侧展示名，固定值、不含隐私
+            let r = crate::image_host::upload(&cfg, &png, "lscreen.png");
+            let _ = tx.send(r);
+            repaint.request_repaint();
+        });
+        self.upload_job = Some(rx);
+        self.upload_filename = copy;
+        self.toast(ctx, "上传中…");
+    }
+
+    /// 图床上传确认框：明确写出目标图床 + 敏感内容提示。层级用
+    /// `Order::Tooltip`——贴图工具栏 pin-bar 是 `Foreground`，普通 Window
+    /// 默认 Middle 会被盖住（2026-12-01 覆盖层真机「点不住」同款坑）；
+    /// 锚窗口顶部居中（pin-bar 贴底，物理错开）且禁拖动。
+    fn show_host_confirm(&mut self, ctx: &egui::Context) {
+        let Some(name) = &self.host_confirm else {
+            return;
+        };
+        let name = name.clone();
+        let mut open = true;
+        let mut confirm = false;
+        egui::Window::new("上传到图床")
+            .order(egui::Order::Tooltip)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .constrain(true)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 40.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(280.0);
+                ui.label(format!("将把当前贴图上传到 {}", name));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("贴图可能含敏感内容，请确认后再上传。")
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.host_confirm = None;
+                    }
+                    if ui.button("上传").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            self.confirm_host_upload(ctx);
+        } else if !open {
+            // 点窗口右上角关闭 = 取消
+            self.host_confirm = None;
         }
     }
 
@@ -1298,7 +1406,8 @@ impl PinApp {
     /// 悬停即出文字提示（icon_button 自带 on_hover_text）。
     fn show_toolbar(&mut self, ctx: &egui::Context, bar: Rect, anchor_x: f32) {
         use crate::ui::toolbar::{
-            action_button, draw_check, draw_close, draw_ocr, draw_save, draw_upload, icon_button,
+            action_button, draw_check, draw_close, draw_host_upload, draw_ocr, draw_save,
+            draw_upload, icon_button,
         };
         // 主排宽度（与 MIN_TOOLBAR_W 同源）：无上传 11 组 ≈354pt、有上传
         // 再加 26pt。OCR 的「|← 收起」「复制」两个按钮不进主排，单独右对齐
@@ -1453,6 +1562,20 @@ impl PinApp {
                             action = Some(ToolbarAction::Upload);
                         }
                     }
+                    // 上传到图床（M21）：配置开关打开 + 凭据齐备时出现；点击
+                    // 先弹确认框，确认后由贴图直接外发（成功后贴图保留）
+                    if self.image_host.usable() {
+                        let busy = upload_busy || self.host_confirm.is_some();
+                        let name = self.image_host.display_name();
+                        let tip = if upload_busy {
+                            "上传中…".to_string()
+                        } else {
+                            format!("上传到 {name}：把贴图发出，图片 URL 自动复制")
+                        };
+                        if action_button(ui, !busy, &tip, draw_host_upload) {
+                            action = Some(ToolbarAction::UploadHost);
+                        }
+                    }
                     if action_button(ui, true, "关闭贴图 (Esc / Delete)", draw_close) {
                         action = Some(ToolbarAction::Close);
                     }
@@ -1549,6 +1672,7 @@ impl PinApp {
             Some(ToolbarAction::ZoomReset) => self.set_zoom(ctx, 1.0),
             Some(ToolbarAction::ZoomIn) => self.step_zoom(ctx, true),
             Some(ToolbarAction::Upload) => self.do_upload(ctx),
+            Some(ToolbarAction::UploadHost) => self.ask_upload_host(ctx),
             Some(ToolbarAction::Edit) => self.do_edit(ctx),
             Some(ToolbarAction::ToggleBare) => self.toggle_bare(ctx),
             Some(ToolbarAction::ToggleOcr) => self.toggle_ocr(ctx),
@@ -1761,6 +1885,13 @@ impl eframe::App for PinApp {
         let ctx = ui.ctx().clone();
         // 建窗期置顶补发（with_always_on_top 在部分 WM 不落地，见方法注释）
         self.ping_window_level(&ctx);
+        // 转贴图引导（M21）：来自覆盖层上传按钮时，首帧提示下一步动作
+        if self.upload_host_hint {
+            self.upload_host_hint = false;
+            if self.image_host.usable() {
+                self.toast(&ctx, "已转贴图：点工具栏上传图标上传到图床");
+            }
+        }
         let full = ui.max_rect();
         // 纯图模式：只显示图片（隐藏边框/工具条/面板），鼠标移入浮出工具条
         let bare = self.bare;
@@ -1849,6 +1980,15 @@ impl eframe::App for PinApp {
         // 贴图窗口的全局关闭键（Snipaste 惯例、单键直达），面板文本没有
         // 需要 Esc 承担的「取消」操作（失焦/重选都无损内容），且用户按
         // Esc 关贴图时若焦点恰好还在正文里，第一次按只失焦的体验更差
+        // 例外（M21）：图床上传确认框打开时，Esc = 取消上传，绝不能顺带
+        // 关掉贴图（确认框正挡在贴图前，误关成本高）
+        if self.host_confirm.is_some() {
+            let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if esc {
+                self.host_confirm = None;
+            }
+            return;
+        }
         let text_focus = ctx.memory(|m| m.focused().is_some());
         let (esc, del, copy_k, save_k, rot_k, flip_h, flip_v) = ctx.input_mut(|i| {
             (
@@ -1919,6 +2059,9 @@ impl eframe::App for PinApp {
         }
         // 上传结果轮询（线程完成时 request_repaint 唤醒本循环）
         self.poll_upload(&ctx);
+        // 图床上传确认框（M21）：Tooltip 层置顶于 pin-bar（Foreground），
+        // 确认后才外发
+        self.show_host_confirm(&ctx);
         // 后台 OCR 结果轮询（同上，识别中顺带保活重绘出转圈动画）
         self.poll_ocr(&ctx);
 

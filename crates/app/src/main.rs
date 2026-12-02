@@ -238,6 +238,10 @@ enum Cmd {
         /// 不崩，面板展开但显示错误文案）
         #[arg(long, value_name = "PATH")]
         ocr_text: Option<PathBuf>,
+        /// 来自覆盖层「上传到图床」按钮（M21）：启动后提示用户点贴图工具
+        /// 栏的上传图标完成外发（贴图不自动上传，上传动作在贴图界面发起）
+        #[arg(long)]
+        upload_host: bool,
     },
     /// 滚动长截图：框选区域后自动滚动内容并拼接为长图（v0.8.0 起三平台；
     /// Wayland 除外）
@@ -565,7 +569,8 @@ fn main() {
             pos,
             scale,
             ocr_text,
-        }) => run_pin(input, pos, scale, ocr_text),
+            upload_host,
+        }) => run_pin(input, pos, scale, ocr_text, upload_host),
         Some(Cmd::Warmup) => run_warmup(),
         Some(Cmd::Config) => run_settings(),
         Some(Cmd::History) => run_history(),
@@ -2595,6 +2600,7 @@ fn run_pin(
     pos: Option<String>,
     scale: f32,
     ocr_text: Option<PathBuf>,
+    upload_host: bool,
 ) -> Result<(), String> {
     // 参数校验前置：避免交互式调用在 stdin 上阻塞等待 EOF
     if !scale.is_finite() || scale <= 0.0 {
@@ -2685,6 +2691,7 @@ fn run_pin(
                     initial_zoom: z0,
                     frame_display,
                     usable: pin::usable_screen(monitor, scale),
+                    upload_host,
                 };
                 Ok(Box::new(pin::PinApp::new(cc, launch)))
             }),
