@@ -122,7 +122,7 @@ lscreen config                                   # 配置面板
 
 > `--region X,Y,W,H` 是**物理像素**坐标，多显示器时基于虚拟桌面原点。
 >
-> `upload` 需先在配置里启用上传命令，未配置时界面上不显示上传按钮。
+> `upload` 需先在配置里启用上传命令，未配置时界面上不显示上传按钮；内置图床见下方「上传：内置图床 / 外部命令 hook」。
 
 ## 📦 安装
 
@@ -200,9 +200,24 @@ engine = "auto"  # auto / ppocr / ocrs；Linux 另可选 tesseract，Win/mac 可
 
 模型来源、许可和离线安装见 [OCR_MODELS.md](docs/OCR_MODELS.md)，验证步骤见 [VERIFY.md](docs/VERIFY.md#本地-pp-ocrm19三平台)。
 
-### 上传 hook（可选）
+### 上传：内置图床 / 外部命令 hook
 
-不内置任何图床 SDK，配好 `[upload]` 后把产物交给任意外部命令（uPic / PicGo / sup / 自写脚本都行）：
+两条并列路径，产物都是「拿到图片 URL → 自动复制到剪贴板 → 记入历史」，协议不同、可只用其一：
+
+**① 内置图床**（设置面板「图床」页配置；覆盖层/贴图工具栏出现上传图标）
+
+```toml
+[image_host]
+show_button = true          # 工具栏显示上传图标（默认关）
+provider = "smms"           # smms = sm.ms；custom = 自定义图床
+token = "xxxx"              # sm.ms 的 API Token（本地明文，仅自己可见）
+```
+
+`custom` 可对接任意兼容 multipart 的图床：填上传 URL、文件字段名、认证头（`{token}` 占位）、返回体里 URL 的 JSON 路径（如 `data.url`）。
+
+点上传图标 → **转贴图**（贴图常驻、可先核对内容）→ 点贴图工具栏的上传图标 → 弹确认框 → 确认才外发。截图可能含敏感内容，故每次外发都要显式确认；只走 https，token 不进日志/历史/URL。
+
+**② 外部命令 hook**（配好 `[upload]` 后把产物交给任意外部命令：uPic / PicGo / sup / 自写脚本都行）
 
 ```toml
 [upload]
@@ -210,6 +225,8 @@ command = ["/usr/local/bin/uploader", "--token", "xxx"]
 ```
 
 约定只有三条：**产物路径经 stdin 传入**（不经 shell、不进 argv，无注入面）、**stdout 第一个非空行视为 URL**（自动复制并记入历史）、**非零退出把 stderr 提示给用户**。命令挂死 30 秒自动终止。
+
+两条路径的差别只在「怎么把图片送出去」：hook 传**路径**给外部命令，内置图床直接发 **PNG 字节**（手写 multipart，不引入任何图床 SDK，保持单文件、无动态库）。
 
 ## 🪟 Wayland 支持
 

@@ -709,11 +709,16 @@ impl PinApp {
 
     /// 图床上传第一步（M21）：进确认态。只记图床名，贴图像素直接取
     /// self.rgba/w/h；确认前不编码、不联网、不落盘。
-    fn ask_upload_host(&mut self, _ctx: &egui::Context) {
+    fn ask_upload_host(&mut self, ctx: &egui::Context) {
         if self.upload_job.is_some() || self.host_confirm.is_some() {
             return; // 上传中 / 已有待确认，防连点
         }
         self.host_confirm = Some(self.image_host.display_name().to_string());
+        // 必须主动请求重绘：按钮点击发生在 ui() 的绘制段末尾，而确认框的
+        // 绘制点（show_host_confirm）在它之前——不补这一下，本帧画不到框，
+        // 而贴图窗无输入事件时 eframe 不再重绘，确认框永远不出现
+        // （2026-12-02 真机「点了上传没弹窗」）。
+        ctx.request_repaint();
     }
 
     /// 确认后真正上传：编码 PNG + 入历史（内存副本，不在保存目录留文件，
@@ -754,8 +759,11 @@ impl PinApp {
 
     /// 图床上传确认框：明确写出目标图床 + 敏感内容提示。层级用
     /// `Order::Tooltip`——贴图工具栏 pin-bar 是 `Foreground`，普通 Window
-    /// 默认 Middle 会被盖住（2026-12-01 覆盖层真机「点不住」同款坑）；
-    /// 锚窗口顶部居中（pin-bar 贴底，物理错开）且禁拖动。
+    /// 默认 Middle 会被盖住（2026-12-01 覆盖层真机「点不住」同款坑）。
+    ///
+    /// 几何：锚**窗口中心**而非顶部——贴图窗口可能很矮（最小 150pt），
+    /// 顶部锚点会把按钮推到窗口外被系统裁掉；居中 + 紧凑排版（宽 240、
+    /// 间距压到最小）保证最小贴图也放得下。禁拖动防拖出窗口。
     fn show_host_confirm(&mut self, ctx: &egui::Context) {
         let Some(name) = &self.host_confirm else {
             return;
@@ -769,17 +777,16 @@ impl PinApp {
             .resizable(false)
             .movable(false)
             .constrain(true)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 40.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_min_width(280.0);
-                ui.label(format!("将把当前贴图上传到 {}", name));
-                ui.add_space(4.0);
+                ui.set_min_width(240.0);
+                ui.label(format!("上传到 {}？", name));
                 ui.label(
-                    egui::RichText::new("贴图可能含敏感内容，请确认后再上传。")
+                    egui::RichText::new("贴图可能含敏感内容，确认后才外发。")
                         .color(ui.visuals().weak_text_color()),
                 );
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
                         self.host_confirm = None;
@@ -1979,21 +1986,20 @@ impl eframe::App for PinApp {
         // 在面板里选中文字按空格会把整个贴图关掉。Esc 刻意不门控：它是
         // 贴图窗口的全局关闭键（Snipaste 惯例、单键直达），面板文本没有
         // 需要 Esc 承担的「取消」操作（失焦/重选都无损内容），且用户按
-        // Esc 关贴图时若焦点恰好还在正文里，第一次按只失焦的体验更差
-        // 例外（M21）：图床上传确认框打开时，Esc = 取消上传，绝不能顺带
-        // 关掉贴图（确认框正挡在贴图前，误关成本高）
-        if self.host_confirm.is_some() {
-            let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-            if esc {
-                self.host_confirm = None;
-            }
-            return;
-        }
+        // Esc 关贴图时若焦点恰好还在正文里，第一次按只失焦的体验更差。
+        // 图床确认框（M21）打开时例外：Esc = 取消上传，绝不能顺带关掉贴图
+        //（见下方 confirm_open 分支）；**绝不能在这里整帧 return**——本段
+        // 位于全部绘制之前，跳帧会让贴图窗口黑屏（2026-12-02 真机复现）
         let text_focus = ctx.memory(|m| m.focused().is_some());
+        // 图床确认框（M21）打开时：键盘只认「Esc = 取消上传」，其余快捷键
+        // （删除/保存/复制/旋转/翻转/缩放/空格）全部忽略——确认框正挡在贴图
+        // 前，误触成本高。**只抑制键位、绝不整帧 return**：本段位于全部
+        // 绘制之前，跳帧会让贴图窗口黑屏（2026-12-02 真机复现）。
+        let confirm_open = self.host_confirm.is_some();
         let (esc, del, copy_k, save_k, rot_k, flip_h, flip_v) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Escape),
-                if text_focus {
+                if text_focus || confirm_open {
                     false
                 } else {
                     i.consume_key(Modifiers::NONE, Key::Delete)
@@ -2001,15 +2007,16 @@ impl eframe::App for PinApp {
                 // Ctrl+C 的原始按键被 egui-winit 吞掉转成 Event::Copy（见 ui/mod.rs
                 // handle_keys 同款注释），consume_key 永远匹配不上，改听事件
                 !text_focus
+                    && !confirm_open
                     && (i.consume_key(Modifiers::COMMAND, Key::C)
                         || i.events.iter().any(|e| matches!(e, egui::Event::Copy))),
-                !text_focus && i.consume_key(Modifiers::COMMAND, Key::S),
+                !text_focus && !confirm_open && i.consume_key(Modifiers::COMMAND, Key::S),
                 // R/H/V 同按 text_focus 门控：consume_key 全局删除匹配事件、
                 // 与控件焦点无关（对照上方 Delete 的门控），不挡的话在面板
                 // 正文里打 r/h/v（含大写）会顺带旋转/翻转贴图本体
-                !text_focus && i.consume_key(Modifiers::NONE, Key::R),
-                !text_focus && i.consume_key(Modifiers::NONE, Key::H),
-                !text_focus && i.consume_key(Modifiers::NONE, Key::V),
+                !text_focus && !confirm_open && i.consume_key(Modifiers::NONE, Key::R),
+                !text_focus && !confirm_open && i.consume_key(Modifiers::NONE, Key::H),
+                !text_focus && !confirm_open && i.consume_key(Modifiers::NONE, Key::V),
             )
         });
         // 缩放键走裸事件扫描而非 consume_key：主键盘 '+' 是 Shift+= 组合
@@ -2028,17 +2035,23 @@ impl eframe::App for PinApp {
         let (zin, zout, zreset, space_copy) = (
             // 缩放键与空格同样按 text_focus 门控：面板正文是可编辑态的
             // TextEdit，在正文里键入 -/+/0 不能顺带步进贴图缩放
-            !text_focus && (key_hit(Key::Plus) || key_hit(Key::Equals)),
-            !text_focus && key_hit(Key::Minus),
-            !text_focus && key_hit(Key::Num0),
+            !text_focus && !confirm_open && (key_hit(Key::Plus) || key_hit(Key::Equals)),
+            !text_focus && !confirm_open && key_hit(Key::Minus),
+            !text_focus && !confirm_open && key_hit(Key::Num0),
             // 空格 = 复制（与双击/Ctrl+C 同语义，不关窗）：贴图最常用的
             // 单手动作，走裸事件扫描与缩放键同款（不区分修饰符）
-            !text_focus && key_hit(Key::Space),
+            !text_focus && !confirm_open && key_hit(Key::Space),
         );
         // 确认窗显示时 Esc/Delete 只取消本次开启；穿透中则先退出穿透
         // （窗口若仍持键盘焦点；区域穿透下点条带即拿回焦点，整窗穿透
         // 失焦后只能靠托盘广播），两种情况都不直接关窗。
-        if esc || del {
+        // 图床确认框（M21）打开时：Esc = 取消上传，其余键位已在解构处
+        // 门控忽略（见上方 confirm_open 说明）；**不整帧 return**。
+        if confirm_open {
+            if esc {
+                self.host_confirm = None;
+            }
+        } else if esc || del {
             if self.pending_full_through_confirmation {
                 self.pending_full_through_confirmation = false;
             } else if self.through {
