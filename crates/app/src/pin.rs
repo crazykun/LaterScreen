@@ -45,6 +45,11 @@ const TOAST_SECS: f64 = 1.6;
 /// token 无效/文件过大），1.6s 根本来不及读（2026-12-02 用户反馈
 /// 「上传失败的 toast 不太明显」）。
 const ERROR_TOAST_SECS: f64 = 5.0;
+/// 纯图悬停小窗的消失延迟：指针离开贴图与小窗后再驻留片刻——跨窗瞬间
+/// 主窗当帧看不到指针，没有延迟小窗会在指针赶到前消失（2026-12-25 用户
+/// 「消失太快，来不及鼠标过去点击」；600ms 又嫌太长，收到 300ms）。期
+/// 间任一窗重新见到指针即续期。
+const BARE_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// toast 级别：Info = 普通提示（短、半透明底）；Error = 失败（长、红底
 /// 白字、锚顶部居中更醒目）。
@@ -70,14 +75,14 @@ pub const PANEL_W: f32 = 300.0;
 /// 图床再 +26≈406 含边距——「识别文字」按钮加入后按 384 保底，图床按钮
 /// (M21) 加入后按 410 保底），窄图也要放得下全部按钮（穿透可恢复的
 /// 死锁防线），见 window_size_at/show_toolbar。
+/// **仅正常模式（固定框）适用**：纯图模式窗口必须严格紧贴图像（2026-12-24
+/// 用户：长图纯图模式两侧两条黑边，要求无黑边），不再用此值钳底；悬停
+/// 工具条是独立小窗，宽即本值（见 show_viewport_toolbar）。
 pub const MIN_TOOLBAR_W: f32 = 436.0;
-/// 极小贴图的窗口最小高：条带 34 + 上下内边距 20 + 图像区 96。初始放大
-/// 到该高度，工具条与图像都可见可操作（与 PANEL_MIN_H 同量级）。
-const MIN_WINDOW_H: f32 = 150.0;
 /// 小图初始放大的显示区下限：宽 = 工具条最小宽对应的图像宽（窗口不再
-/// 是大片空框），高 = [`MIN_WINDOW_H`] 对应的图像高
+/// 是大片空框），高 96（窗口最小高 = 此值 + 上下内边距 20）
 const MIN_DISPLAY_W: f32 = MIN_TOOLBAR_W - 2.0 * PAD;
-const MIN_DISPLAY_H: f32 = MIN_WINDOW_H - BAR_H - 2.0 * PAD;
+const MIN_DISPLAY_H: f32 = 96.0;
 /// 放大用最近邻（滚轮放大像素格清晰），缩小用线性
 fn texture_options() -> egui::TextureOptions {
     egui::TextureOptions {
@@ -162,7 +167,9 @@ fn flip_rgba(rgba: &mut [u8], w: u32, h: u32, horizontal: bool) {
 /// 开合共用——正常模式窗口 = 固定框（见 frame_display），缩放不改它。
 fn window_size_at(image: Vec2, panel_open: bool) -> Vec2 {
     let mut x = (image.x + 2.0 * PAD).max(MIN_TOOLBAR_W);
-    let mut y = image.y + 2.0 * PAD + BAR_H;
+    // 工具条在图像下方的独立置顶小窗里（2026-12-25 统一，边框/纯图同款
+    // 处理），窗口只包图像 + 四周内边距
+    let mut y = image.y + 2.0 * PAD;
     if panel_open {
         x += PANEL_W;
         y = y.max(PANEL_MIN_H);
@@ -174,6 +181,16 @@ fn window_size_at(image: Vec2, panel_open: bool) -> Vec2 {
 /// 公式）：[`initial_layout`] 的 frame_display 喂这里，run_pin 建窗用。
 pub fn window_size_for_frame(frame_display: Vec2, panel_open: bool) -> Vec2 {
     window_size_at(frame_display, panel_open)
+}
+
+/// 纯图模式窗口尺寸 = 图像当前显示尺寸（base × zoom），**无任何保底
+/// 钳制**——窗口必须严格紧贴图像，此前宽度钳 [`MIN_TOOLBAR_W`] 会让
+/// 宽差被中心锚左右平分成两条全高黑边（2026-12-24 用户：长图纯图模式
+/// 「还是显示两次的黑边」，要求无黑边）。宽度因此可远小于工具条保底：
+/// 悬停工具条在独立置顶小窗里，本窗口不因悬停 resize（见
+/// [`Self::show_viewport_toolbar`]）。
+fn bare_window_size(base: Vec2, zoom: f32) -> Vec2 {
+    Vec2::new(base.x * zoom, base.y * zoom)
 }
 
 /// 系统栏预留（贴图所在屏的窗口适配用，与历史窗口默认摆放同一约定）：
@@ -251,7 +268,7 @@ const FIT_SCREEN_PORTION: f32 = 0.75;
 fn zoom_cap(base: Vec2, panel_open: bool, area: Vec2) -> f32 {
     let panel = if panel_open { PANEL_W } else { 0.0 };
     let tx = (area.x - 2.0 * PAD - panel).max(0.0);
-    let ty = (area.y - 2.0 * PAD - BAR_H).max(0.0);
+    let ty = (area.y - 2.0 * PAD).max(0.0);
     let cap_x = (tx / base.x).max(0.0);
     let cap_y = (ty / base.y).max(0.0);
     cap_x.min(cap_y).max(0.05)
@@ -373,8 +390,6 @@ enum ToolbarAction {
     ToggleBare,
     /// 识别文字：无结果时=后台识别并打开右侧面板；已有结果时=开/关面板
     ToggleOcr,
-    /// 收起右侧识别结果面板（工具栏最右侧的 |← 按钮）
-    CollapseOcr,
 }
 
 /// 右侧「识别结果」面板的内容状态。`None`（PinApp.ocr）= 尚未识别过。
@@ -389,11 +404,14 @@ enum OcrPanel {
 }
 
 /// 面板内部控件发出的动作（先收集、闭包外执行，避免借用冲突）。
-/// 复制/收起已收进底部工具栏（ToolbarAction::CopyAll 语义/OCR 开合），
-/// 面板本体只留内容与重试。
+/// 面板专属的「复制全文」「收起面板」直接放面板标题栏（2026-12-25：
+/// 曾收进工具条右端，独立工具条小窗化后与主排末两个按钮（×/✓）重叠
+/// 把它们挤没——面板自己的操作归面板，主工具条保持纯图像操作）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelAction {
     Retry,
+    CopyAll,
+    Collapse,
 }
 
 /// 用户点击穿透入口后的下一步。区域穿透可直接应用；整窗穿透在本贴图窗口
@@ -507,6 +525,19 @@ pub struct PinApp {
     /// 纯图模式：只显示图片（隐藏边框/工具条/面板），鼠标移入浮出工具条。
     /// 窗口尺寸 = 图像当前显示尺寸（base × zoom），面板状态保留但不显示
     bare: bool,
+    /// 纯图模式悬停工具条**小窗**是否可见。悬停（指针在贴图或小窗内）
+    /// 时弹出独立置顶小窗承载单行工具条，移出即撤——本窗口从不因悬停
+    /// resize（resize 即闪烁，2026-12-25 用户）。
+    bare_hover_open: bool,
+    /// 上一帧指针是否在工具条小窗内（immediate 视口的输入当帧才可知，
+    /// 供下一帧主窗判定小窗存留——指针从图像移到小窗上时小窗不能闪没）
+    toolbar_pointer: bool,
+    /// 悬停保活截止时刻：指针离开贴图与小窗后小窗再驻留
+    /// [`BARE_HIDE_DELAY`]，期间任一窗重新见到指针即续期
+    bare_hover_deadline: std::time::Instant,
+    /// 主排按钮行**实测**宽度（Area 渲染后回填；0 = 尚未量过，用估算值）。
+    /// 估算 380/406 偏小会让居中锚定偏右、小窗左侧留空（2026-12-25 用户）
+    toolbar_row_w: f32,
     /// 右侧「识别结果」面板是否展开。展开/收起会增减窗口宽度（R3），
     /// 面板内容见 [`PinApp::ocr`]
     panel_open: bool,
@@ -679,6 +710,10 @@ impl PinApp {
             host_confirm,
             upload_host_hint: upload_host,
             bare: false,
+            bare_hover_open: false,
+            toolbar_pointer: false,
+            bare_hover_deadline: std::time::Instant::now(),
+            toolbar_row_w: 0.0,
             panel_open: ocr.is_some(),
             panel_anim: 0.0,
             ocr,
@@ -891,7 +926,7 @@ impl PinApp {
     }
 
     fn do_close(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
     /// 工具条「识别文字」按钮：无结果/上次失败 → 后台识别并展开面板；
@@ -912,23 +947,31 @@ impl PinApp {
     /// 宽）——滚轮/按钮缩放只改框内图像大小、框不动（用户 2026-11-28
     /// 明确要求，恢复旧 R9 固定框；框自身的尺寸只在建窗与旋转/翻转重
     /// 适配时变化，见 `frame_display`）。纯图模式无框，窗口 = 图像当前
-    /// 显示尺寸（base × zoom，宽度保底 [`MIN_TOOLBAR_W`]），随缩放跟随。
+    /// 显示尺寸（[`bare_window_size`]），随缩放跟随、严格紧贴无黑边
+    /// （2026-12-24 用户：长图两侧黑边，要求去掉宽度保底钳制）。
     fn current_window_size(&self) -> Vec2 {
         if self.bare {
-            Vec2::new(
-                (self.base.x * self.zoom).max(MIN_TOOLBAR_W),
-                self.base.y * self.zoom,
-            )
+            // 纯图：窗口**恒**严格紧贴图像（零黑边）。悬停工具条在独立
+            // 置顶小窗里（见 show_viewport_toolbar），本窗口不再随悬停
+            // resize——resize 时 glow 表面重建会让整窗闪一帧（2026-12-25
+            // 用户连续两版反馈「闪一下」），从根源上不 resize 就没有闪烁
+            bare_window_size(self.base, self.zoom)
         } else {
             window_size_at(self.frame_display, self.panel_open)
         }
     }
 
-    /// 纯图模式切换：只显示图片（隐藏边框/工具条/面板），鼠标移入浮出工具条。
-    /// 进入时窗口收到图像当前显示尺寸，退出恢复完整布局（2026-11-23 用户要求）。
+    /// 纯图模式切换：只显示图片（隐藏边框/工具条/面板），鼠标移入在图像
+    /// 下方浮出单行工具条带。进入时窗口收到图像当前显示尺寸（条带从收起
+    /// 态开始——指针多半停在原工具条按钮上，已不在纯图窗口内），退出恢复
+    /// 完整布局（2026-11-23 用户要求）。
     fn toggle_bare(&mut self, ctx: &egui::Context) {
         self.bare = !self.bare;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.current_window_size()));
+        self.bare_hover_open = false;
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            ViewportCommand::InnerSize(self.current_window_size()),
+        );
     }
 
     /// 面板开合（R3）：展开/收起只增减窗口宽度（PANEL_W），图像显示区域
@@ -938,7 +981,10 @@ impl PinApp {
             return;
         }
         self.panel_open = open;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.current_window_size()));
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            ViewportCommand::InnerSize(self.current_window_size()),
+        );
     }
 
     /// 后台启动 OCR（不卡 UI，线程 + channel 同 upload_job/scan_ocr 模式）。
@@ -1220,7 +1266,10 @@ impl PinApp {
         self.frame_display = self.base * self.zoom;
         // 基准尺寸变了，视口中心回图像中心
         self.view_center = self.base / 2.0;
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.current_window_size()));
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            ViewportCommand::InnerSize(self.current_window_size()),
+        );
     }
 
     fn rotate_cw(&mut self, ctx: &egui::Context) {
@@ -1300,7 +1349,7 @@ impl PinApp {
         }
         self.frame_display = frame_display;
         let win = self.current_window_size();
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(win));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::InnerSize(win));
         // 西/北：对侧边/角固定，窗口位置 = 固定边角 − 新窗口尺寸
         if r.west || r.north {
             let mut target = r.anchor;
@@ -1310,7 +1359,10 @@ impl PinApp {
             if r.north {
                 target.y = r.anchor.y + r.start_window.y - win.y;
             }
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                ViewportCommand::OuterPosition(target),
+            );
             self.pos = (target.x, target.y);
         }
         // 窗口尺寸变化 → 底部条带位置变化，强制下一帧重发输入区
@@ -1328,7 +1380,10 @@ impl PinApp {
         self.zoom = z;
         // 纯图模式无框：窗口 = 图像当前显示尺寸，缩放时跟随
         if self.bare {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.current_window_size()));
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                ViewportCommand::InnerSize(self.current_window_size()),
+            );
         }
         let pct = (z * 100.0).round() as i32;
         self.toast(ctx, format!("{pct}%"));
@@ -1356,7 +1411,7 @@ impl PinApp {
         } else {
             egui::viewport::WindowLevel::Normal
         };
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::WindowLevel(level));
         self.toast(
             ctx,
             if self.topmost {
@@ -1384,9 +1439,10 @@ impl PinApp {
         if now < self.next_topmost_ping {
             return;
         }
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-            egui::viewport::WindowLevel::AlwaysOnTop,
-        ));
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            ViewportCommand::WindowLevel(egui::viewport::WindowLevel::AlwaysOnTop),
+        );
         self.topmost_pings -= 1;
         self.next_topmost_ping = now + 0.3;
     }
@@ -1437,7 +1493,10 @@ impl PinApp {
         self.zoom = new_zoom;
         // 纯图模式无框：窗口跟随图像显示尺寸
         if self.bare {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(self.current_window_size()));
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                ViewportCommand::InnerSize(self.current_window_size()),
+            );
         }
 
         let pct = (new_zoom * 100.0).round() as i32;
@@ -1445,33 +1504,72 @@ impl PinApp {
         self.toast(ctx, format!("{dir}{pct}%"));
     }
 
-    /// 底部条带工具条：按钮在图像外侧的专属条带里（与截图覆盖层
-    /// 「工具栏在选区下方」同布局），不遮挡贴图内容。
+    /// 悬停工具条的独立置顶小窗（边框/纯图统一，2026-12-25）：宽随按钮
+    /// 行实测值、高 = [`crate::ui::toolbar::BTN`] + 16，无边框透明、
+    /// 置顶。immediate 视口在主窗帧内同步执行，可直接借用 `self` 渲染
+    /// 并记账。小窗内按钮的 ViewportCommand 一律
+    /// `send_viewport_cmd_to(ViewportId::ROOT)` 显式发主窗——
+    /// `send_viewport_cmd` 发给当前视口，在小窗回调里就是小窗自己
+    /// （关闭 × 曾因此「点了没反应」）。
+    fn show_viewport_toolbar(&mut self, pin_ctx: &egui::Context, pos: Pos2, size: Vec2) {
+        let bar = Rect::from_min_size(Pos2::ZERO, size);
+        pin_ctx.show_viewport_immediate(
+            egui::ViewportId(egui::Id::new("pin-toolbar")),
+            egui::ViewportBuilder::default()
+                .with_app_id("lscreen-pin-toolbar")
+                .with_position(pos)
+                .with_inner_size(size)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top()
+                .with_resizable(false),
+            |ui, _class| {
+                // 指针在小窗内：供下一帧主窗联合判定小窗存留（指针从图
+                // 像挪到小窗上时，主窗已经看不到指针）
+                self.toolbar_pointer = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
+                // 焦点在小窗时 Esc 也要能关贴图
+                use egui::{Key, Modifiers};
+                if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
+                    self.do_close(pin_ctx);
+                }
+                // 圆角底板：模仿截图覆盖层工具条的 Frame::popup 观感——
+                // 加深底 + 圆角 + 细描边，四角外露出桌面（2026-12-25 用户）
+                let bg = Rect::from_min_size(Pos2::new(2.0, 2.0), size - Vec2::splat(4.0));
+                ui.painter().rect_filled(bg, 6.0, ui.visuals().window_fill);
+                ui.painter().rect_stroke(
+                    bg,
+                    6.0,
+                    ui.visuals().window_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                self.show_toolbar(ui.ctx(), bar);
+            },
+        );
+    }
+
+    /// 工具条按钮行：渲染进 `ctx` 所在视口（当前唯一调用方是工具条独立
+    /// 小窗，见 [`Self::show_viewport_toolbar`]）。按钮动作统一收集进
+    /// `ToolbarAction`、由本函数末尾分发，视口命令一律
+    /// `send_viewport_cmd_to(ViewportId::ROOT)` 落到贴图窗口。
     ///
-    /// 全图标常驻（v0.11.4）：窗口宽度由 [`MIN_TOOLBAR_W`] 保底，不再按
-    /// 宽度收纳进「更多」——收纳曾把穿透按钮藏进二级菜单，穿透开启后
-    /// 菜单锚在穿透窗口里点不开，只剩 Esc/托盘两条暗道可恢复。
-    /// 悬停即出文字提示（icon_button 自带 on_hover_text）。
-    fn show_toolbar(&mut self, ctx: &egui::Context, bar: Rect, anchor_x: f32) {
+    /// 全图标常驻（v0.11.4）：不再按宽度收纳进「更多」——收纳曾把穿透
+    /// 按钮藏进二级菜单，穿透开启后菜单锚在穿透窗口里点不开，只剩
+    /// Esc/托盘两条暗道可恢复。纯图模式窗口严格紧贴图像（2026-12-24
+    /// 用户要求无黑边），悬停工具条在独立小窗，任何动作依旧常驻不进
+    /// 二级菜单。悬停即出文字提示（icon_button 自带 on_hover_text）。
+    fn show_toolbar(&mut self, ctx: &egui::Context, bar: Rect) {
         use crate::ui::toolbar::{
             action_button, draw_check, draw_close, draw_host_upload, draw_ocr, draw_save,
             draw_upload, icon_button,
         };
-        // 主排宽度（与 MIN_TOOLBAR_W 同源）：无上传 11 组 ≈354pt、有上传
-        // 再加 26pt。OCR 的「|← 收起」「复制」两个按钮不进主排，单独右对齐
-        // 到条带最右缘（用户 2026-11-19 要求），主排保持图像区中心不变。
-        let ocr_copy_ready = self.panel_open && matches!(&self.ocr, Some(OcrPanel::Done { .. }));
-        let shown = if self.upload_cmd.is_some() {
-            406.0
-        } else {
-            380.0
-        };
-        // 锚定图像区中心；图像窄于整排时钳回条带内（不越出窗口）
+        // 主排恒单行，从条带内边距 8pt 起**左对齐**——小窗本身已左对齐
+        // 图像左缘（2026-12-25 用户「按钮组从图片左侧开始」），首帧小窗
+        // 尺寸未跟上内容宽时右侧短暂溢出，下一帧实测行宽回填即恢复
         let pos = Pos2::new(
-            (anchor_x - shown / 2.0).clamp(
-                bar.min.x + 8.0,
-                (bar.max.x - shown - 8.0).max(bar.min.x + 8.0),
-            ),
+            bar.min.x + 8.0,
             bar.center().y - crate::ui::toolbar::BTN / 2.0,
         );
         let mut action = None;
@@ -1483,226 +1581,171 @@ impl PinApp {
         );
         let (ocr_busy, ocr_open) = (self.ocr_job.is_some(), self.panel_open);
         let bare = self.bare;
-        egui::Area::new(egui::Id::new("pin-bar"))
+        // 主排按钮行（正常模式条带与纯图悬停条带共用同一份内容、顺序与
+        // 提示语）
+        let mut button_row = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+            if icon_button(ui, topmost, "置顶：保持在最上层（点击切换）", draw_topmost).clicked()
+            {
+                action = Some(ToolbarAction::ToggleTopmost);
+            }
+            // 区域穿透平台（X11）：条带保留交互，再点本按钮恢复；
+            // 整窗平台首次开启前会明确提示只能用 Esc/托盘恢复。
+            let tip = if lscreen_capture::NativeWindow::input_region_supported() {
+                "点击穿透：图片区点击穿到下层窗口，工具条仍可操作（再点一次恢复，或 Esc/托盘菜单）"
+            } else {
+                "点击穿透：整窗将不再接收点击，开启前会提示恢复方式"
+            };
+            if icon_button(ui, through, tip, draw_through).clicked() {
+                action = Some(ToolbarAction::ToggleThrough);
+            }
+            if action_button(ui, true, "顺时针旋转 90° (R)", draw_rotate) {
+                action = Some(ToolbarAction::Rotate);
+            }
+            if action_button(ui, true, "水平翻转 (H)", draw_flip) {
+                action = Some(ToolbarAction::FlipHorizontal);
+            }
+            if action_button(ui, true, "垂直翻转 (V)", draw_flip_v) {
+                action = Some(ToolbarAction::FlipVertical);
+            }
+            if action_button(ui, true, "缩小（键盘 -）", draw_minus) {
+                action = Some(ToolbarAction::ZoomOut);
+            }
+            // 百分比 = 缩放预览，点击重置 100%。与图标按钮同槽位、
+            // 同分层底色（静置淡底/悬停亮底），整排视觉一致
+            let pct = (zoom * 100.0).round() as i32;
+            let (slot, resp) = ui.allocate_exact_size(
+                Vec2::new(44.0, crate::ui::toolbar::BTN),
+                egui::Sense::click(),
+            );
+            let zoom_vis = ui.style().interact(&resp);
+            let zoom_bg = if resp.hovered() {
+                zoom_vis.weak_bg_fill
+            } else {
+                ui.style().visuals.extreme_bg_color
+            };
+            ui.painter().rect_filled(slot, 4.0, zoom_bg);
+            // 垂直居中带 cap 校准（与标号同源问题）：egui 整行居中
+            // 含下伸部，数字会偏高——基线放到「槽位中心 + cap/2」
+            let font_id = egui::FontId::proportional(12.0);
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(format!("{pct}%"), font_id, zoom_vis.fg_stroke.color);
+            let baseline_in_row = galley
+                .rows
+                .first()
+                .and_then(|r| r.glyphs.first().map(|g| g.pos.y))
+                .unwrap_or_else(|| galley.size().y * 0.5);
+            let baseline = slot.center().y + crate::ui::cap_ratio() * 12.0 * 0.5;
+            ui.painter().galley(
+                egui::Pos2::new(
+                    slot.center().x - galley.size().x * 0.5,
+                    baseline - baseline_in_row,
+                ),
+                galley,
+                zoom_vis.fg_stroke.color,
+            );
+            if resp
+                .on_hover_text("缩放预览，点击重置为 100%（键盘 0）")
+                .clicked()
+            {
+                action = Some(ToolbarAction::ZoomReset);
+            }
+            if action_button(ui, true, "放大（键盘 +）", draw_plus) {
+                action = Some(ToolbarAction::ZoomIn);
+            }
+            // 编辑：交给独立标注窗（保存/复制/贴图回交在这里做）
+            if action_button(
+                ui,
+                true,
+                "返回编辑：在标注窗打开本贴图（可标注/OCR）",
+                draw_edit,
+            ) {
+                action = Some(ToolbarAction::Edit);
+            }
+            // 纯图模式：只显示图片，鼠标移入浮出工具条（再点恢复）
+            let bare_tip = if bare {
+                "显示外层：恢复边框与工具栏"
+            } else {
+                "隐藏外层：只显示图片（鼠标移入浮出工具栏）"
+            };
+            if action_button(ui, true, bare_tip, draw_bare) {
+                action = Some(ToolbarAction::ToggleBare);
+            }
+            // 识别文字：无结果时点击=后台识别并展开右侧面板；已有
+            // 结果=开/合面板；识别中=禁用防连点（R2）。面板展开时
+            // 按钮高亮（选中态），语义同「面板开关」
+            let ocr_tip = if ocr_busy {
+                "识别中…"
+            } else if self
+                .ocr
+                .as_ref()
+                .is_some_and(|s| matches!(s, OcrPanel::Done { .. }))
+            {
+                "识别文字：开/合右侧结果面板（点重试按钮可重新识别）"
+            } else {
+                "识别文字：在贴图内识别文字，结果显示在右侧面板"
+            };
+            if ocr_busy {
+                action_button(ui, false, ocr_tip, draw_ocr);
+            } else if icon_button(ui, ocr_open, ocr_tip, draw_ocr).clicked() {
+                action = Some(ToolbarAction::ToggleOcr);
+            }
+            if action_button(ui, true, "保存为 PNG (Ctrl+S)", draw_save) {
+                action = Some(ToolbarAction::Save);
+            }
+            // 上传按钮仅配置了 [upload].command 时出现
+            if self.upload_cmd.is_some() {
+                let tip = if upload_busy {
+                    "上传中…"
+                } else {
+                    "上传：保存并交给外部命令，链接自动复制"
+                };
+                if action_button(ui, !upload_busy, tip, draw_upload) {
+                    action = Some(ToolbarAction::Upload);
+                }
+            }
+            // 上传到图床（M21）：配置开关打开 + 凭据齐备时出现；点击
+            // 先弹确认框，确认后由贴图直接外发（成功后贴图保留）
+            if self.image_host.usable() {
+                let busy = upload_busy || self.host_confirm.is_some();
+                let name = self.image_host.display_name();
+                let tip = if upload_busy {
+                    "上传中…".to_string()
+                } else {
+                    format!("上传到 {name}：把贴图发出，图片 URL 自动复制")
+                };
+                if action_button(ui, !busy, &tip, draw_host_upload) {
+                    action = Some(ToolbarAction::UploadHost);
+                }
+            }
+            if action_button(ui, true, "关闭贴图 (Esc / Delete)", draw_close) {
+                action = Some(ToolbarAction::Close);
+            }
+            // 最常用动作放最右：对号 = 复制并关闭（仅复制走双击/Ctrl+C）
+            if action_button(
+                ui,
+                true,
+                "复制并关闭 (空格 同款；Ctrl+C/双击 仅复制)",
+                draw_check,
+            ) {
+                action = Some(ToolbarAction::CopyAndClose);
+            }
+        };
+        let bar_resp = egui::Area::new(egui::Id::new("pin-bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .interactable(true)
             .movable(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                    if icon_button(ui, topmost, "置顶：保持在最上层（点击切换）", draw_topmost)
-                        .clicked()
-                    {
-                        action = Some(ToolbarAction::ToggleTopmost);
-                    }
-                    // 区域穿透平台（X11）：条带保留交互，再点本按钮恢复；
-                    // 整窗平台首次开启前会明确提示只能用 Esc/托盘恢复。
-                    let tip = if lscreen_capture::NativeWindow::input_region_supported() {
-                        "点击穿透：图片区点击穿到下层窗口，工具条仍可操作（再点一次恢复，或 Esc/托盘菜单）"
-                    } else {
-                        "点击穿透：整窗将不再接收点击，开启前会提示恢复方式"
-                    };
-                    if icon_button(ui, through, tip, draw_through).clicked() {
-                        action = Some(ToolbarAction::ToggleThrough);
-                    }
-                    if action_button(ui, true, "顺时针旋转 90° (R)", draw_rotate) {
-                        action = Some(ToolbarAction::Rotate);
-                    }
-                    if action_button(ui, true, "水平翻转 (H)", draw_flip) {
-                        action = Some(ToolbarAction::FlipHorizontal);
-                    }
-                    if action_button(ui, true, "垂直翻转 (V)", draw_flip_v) {
-                        action = Some(ToolbarAction::FlipVertical);
-                    }
-                    if action_button(ui, true, "缩小（键盘 -）", draw_minus) {
-                        action = Some(ToolbarAction::ZoomOut);
-                    }
-                    // 百分比 = 缩放预览，点击重置 100%。与图标按钮同槽位、
-                    // 同分层底色（静置淡底/悬停亮底），整排视觉一致
-                    let pct = (zoom * 100.0).round() as i32;
-                    let (slot, resp) = ui.allocate_exact_size(
-                        Vec2::new(44.0, crate::ui::toolbar::BTN),
-                        egui::Sense::click(),
-                    );
-                    let zoom_vis = ui.style().interact(&resp);
-                    let zoom_bg = if resp.hovered() {
-                        zoom_vis.weak_bg_fill
-                    } else {
-                        ui.style().visuals.extreme_bg_color
-                    };
-                    ui.painter().rect_filled(slot, 4.0, zoom_bg);
-                    // 垂直居中带 cap 校准（与标号同源问题）：egui 整行居中
-                    // 含下伸部，数字会偏高——基线放到「槽位中心 + cap/2」
-                    let font_id = egui::FontId::proportional(12.0);
-                    let galley = ui.painter().layout_no_wrap(
-                        format!("{pct}%"),
-                        font_id,
-                        zoom_vis.fg_stroke.color,
-                    );
-                    let baseline_in_row = galley
-                        .rows
-                        .first()
-                        .and_then(|r| r.glyphs.first().map(|g| g.pos.y))
-                        .unwrap_or_else(|| galley.size().y * 0.5);
-                    let baseline = slot.center().y + crate::ui::cap_ratio() * 12.0 * 0.5;
-                    ui.painter().galley(
-                        egui::Pos2::new(
-                            slot.center().x - galley.size().x * 0.5,
-                            baseline - baseline_in_row,
-                        ),
-                        galley,
-                        zoom_vis.fg_stroke.color,
-                    );
-                    if resp
-                        .on_hover_text("缩放预览，点击重置为 100%（键盘 0）")
-                        .clicked()
-                    {
-                        action = Some(ToolbarAction::ZoomReset);
-                    }
-                    if action_button(ui, true, "放大（键盘 +）", draw_plus) {
-                        action = Some(ToolbarAction::ZoomIn);
-                    }
-                    // 编辑：交给独立标注窗（保存/复制/贴图回交在这里做）
-                    if action_button(ui, true, "返回编辑：在标注窗打开本贴图（可标注/OCR）", draw_edit)
-                    {
-                        action = Some(ToolbarAction::Edit);
-                    }
-                    // 纯图模式：只显示图片，鼠标移入浮出工具条（再点恢复）
-                    let bare_tip = if bare {
-                        "显示外层：恢复边框与工具栏"
-                    } else {
-                        "隐藏外层：只显示图片（鼠标移入浮出工具栏）"
-                    };
-                    if action_button(ui, true, bare_tip, draw_bare) {
-                        action = Some(ToolbarAction::ToggleBare);
-                    }
-                    // 识别文字：无结果时点击=后台识别并展开右侧面板；已有
-                    // 结果=开/合面板；识别中=禁用防连点（R2）。面板展开时
-                    // 按钮高亮（选中态），语义同「面板开关」
-                    let ocr_tip = if ocr_busy {
-                        "识别中…"
-                    } else if self
-                        .ocr
-                        .as_ref()
-                        .is_some_and(|s| matches!(s, OcrPanel::Done { .. }))
-                    {
-                        "识别文字：开/合右侧结果面板（点重试按钮可重新识别）"
-                    } else {
-                        "识别文字：在贴图内识别文字，结果显示在右侧面板"
-                    };
-                    if ocr_busy {
-                        action_button(ui, false, ocr_tip, draw_ocr);
-                    } else if icon_button(ui, ocr_open, ocr_tip, draw_ocr).clicked() {
-                        action = Some(ToolbarAction::ToggleOcr);
-                    }
-                    if action_button(ui, true, "保存为 PNG (Ctrl+S)", draw_save) {
-                        action = Some(ToolbarAction::Save);
-                    }
-                    // 上传按钮仅配置了 [upload].command 时出现
-                    if self.upload_cmd.is_some() {
-                        let tip = if upload_busy {
-                            "上传中…"
-                        } else {
-                            "上传：保存并交给外部命令，链接自动复制"
-                        };
-                        if action_button(ui, !upload_busy, tip, draw_upload) {
-                            action = Some(ToolbarAction::Upload);
-                        }
-                    }
-                    // 上传到图床（M21）：配置开关打开 + 凭据齐备时出现；点击
-                    // 先弹确认框，确认后由贴图直接外发（成功后贴图保留）
-                    if self.image_host.usable() {
-                        let busy = upload_busy || self.host_confirm.is_some();
-                        let name = self.image_host.display_name();
-                        let tip = if upload_busy {
-                            "上传中…".to_string()
-                        } else {
-                            format!("上传到 {name}：把贴图发出，图片 URL 自动复制")
-                        };
-                        if action_button(ui, !busy, &tip, draw_host_upload) {
-                            action = Some(ToolbarAction::UploadHost);
-                        }
-                    }
-                    if action_button(ui, true, "关闭贴图 (Esc / Delete)", draw_close) {
-                        action = Some(ToolbarAction::Close);
-                    }
-                    // 最常用动作放最右：对号 = 复制并关闭（仅复制走双击/Ctrl+C）
-                    if action_button(ui, true, "复制并关闭 (空格 同款；Ctrl+C/双击 仅复制)", draw_check) {
-                        action = Some(ToolbarAction::CopyAndClose);
-                    }
-                });
+                ui.horizontal(&mut button_row);
             });
+        // 回填实测行宽：下一帧起小窗尺寸与居中锚定都用精确值（首帧为估算）
+        self.toolbar_row_w = bar_resp.response.rect.width();
 
-        // OCR 的两个操作按钮单独右对齐到条带最右缘（用户 2026-11-19）：
-        // 主排仍居中，|← 收起 + 复制 贴窗口右边，顺序 = 复制在最右。
-        let ocr_actions_w =
-            (if self.panel_open { 26.0 } else { 0.0 }) + (if ocr_copy_ready { 46.0 } else { 0.0 });
-        if ocr_actions_w > 0.0 {
-            let right = Pos2::new(
-                (bar.max.x - ocr_actions_w - 8.0).max(bar.min.x + 8.0),
-                bar.center().y - crate::ui::toolbar::BTN / 2.0,
-            );
-            egui::Area::new(egui::Id::new("pin-bar-ocr-actions"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(right)
-                .interactable(true)
-                .movable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                        // |← 收起文字识别（下载图标旋转 90°：左竖线=边界，
-                        // 左箭头=把面板推回去收起）
-                        if self.panel_open
-                            && action_button(ui, true, "收起文字识别结果面板", draw_collapse_ocr)
-                        {
-                            action = Some(ToolbarAction::CollapseOcr);
-                        }
-                        // 识别完成：最右侧「复制全文」，面板本体只留内容
-                        if ocr_copy_ready {
-                            let (slot, resp) = ui.allocate_exact_size(
-                                egui::vec2(44.0, crate::ui::toolbar::BTN),
-                                egui::Sense::click(),
-                            );
-                            let slot_vis = ui.style().interact(&resp);
-                            ui.painter().rect_filled(
-                                slot,
-                                4.0,
-                                if resp.hovered() {
-                                    slot_vis.weak_bg_fill
-                                } else {
-                                    ui.style().visuals.extreme_bg_color
-                                },
-                            );
-                            let galley = ui.painter().layout_no_wrap(
-                                "复制".into(),
-                                egui::FontId::proportional(12.0),
-                                slot_vis.fg_stroke.color,
-                            );
-                            let base = slot.center().y + crate::ui::cap_ratio() * 12.0 * 0.5;
-                            let ink_y = galley
-                                .rows
-                                .first()
-                                .and_then(|r| r.glyphs.first().map(|g| g.pos.y))
-                                .unwrap_or(galley.size().y * 0.5);
-                            ui.painter().galley(
-                                egui::Pos2::new(
-                                    slot.center().x - galley.size().x * 0.5,
-                                    base - ink_y,
-                                ),
-                                galley,
-                                slot_vis.fg_stroke.color,
-                            );
-                            if resp.on_hover_text("复制识别全文").clicked() {
-                                if let Some(OcrPanel::Done { text, .. }) = &self.ocr {
-                                    let _ = crate::export::copy_text_to_clipboard(text);
-                                    self.toast(ctx, "已复制全文");
-                                }
-                            }
-                        }
-                    });
-                });
-        }
+        // 面板专属操作（|← 收起、复制全文）不再挤在工具条右端：独立小窗
+        // 宽度只包主排，右对齐坐标会落在主排末两个按钮（×/✓）上把它们
+        // 盖住（2026-12-25 用户反馈）——已移回面板标题栏，见 show_ocr_panel
         match action {
             Some(ToolbarAction::Save) => self.do_save(ctx),
             Some(ToolbarAction::Close) => self.do_close(ctx),
@@ -1724,7 +1767,6 @@ impl PinApp {
             Some(ToolbarAction::Edit) => self.do_edit(ctx),
             Some(ToolbarAction::ToggleBare) => self.toggle_bare(ctx),
             Some(ToolbarAction::ToggleOcr) => self.toggle_ocr(ctx),
-            Some(ToolbarAction::CollapseOcr) => self.set_panel_open(ctx, false),
             _ => {}
         }
     }
@@ -1735,6 +1777,7 @@ impl PinApp {
     /// 这里只叠内容。`panel_rect` 由调用方按「窗口右侧 − 底部条带」切出，
     /// 宽度即 [`PANEL_W`]（WM 未服从放大时为 0，见 ui() 的 side_w 反推）。
     fn show_ocr_panel(&mut self, ui: &mut egui::Ui, panel_rect: Rect, reveal: f32) {
+        use crate::ui::toolbar::action_button;
         let ctx = ui.ctx().clone();
         // 关闭方向不做淡出：panel_open 翻 false 的同一帧立即不绘内容
         if !self.panel_open || panel_rect.width() <= 0.5 || reveal <= 0.5 {
@@ -1759,7 +1802,10 @@ impl PinApp {
             ),
         );
 
-        // ---- 标题区：只一行状态文字，与正文彻底解耦。
+        // ---- 标题区：左侧标题/状态文字，右侧面板专属操作（复制全文、收起）。
+        // 复制/收起曾收进底部工具条右端（2026-11-19），工具条改独立小窗后
+        // 小窗宽度只包主排、右对齐会压住主排末两个按钮（×/✓）把它们挤没
+        // ——面板自己的操作放回标题栏右侧（2026-12-25 用户反馈）。
         // 不开独立 layer 的 Area：Area 的 move_response 会在命中搜索里阻断
         // 下层（egui hit_test.rs「指针被覆盖即停止向下查找」），面板区域永远
         // 收不到窗口拖动——movable(false)、Label selectable(false) 都绕不开
@@ -1795,6 +1841,24 @@ impl PinApp {
                                 .selectable(false),
                             );
                         }
+                        // 面板专属操作右对齐（right_to_left 首个=最右）：最右
+                        // 收起面板，左一个复制全文（与旧「× / 复制全部」同序）
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                            if action_button(
+                                ui,
+                                true,
+                                "收起面板（工具条「识别文字」可再展开）",
+                                draw_collapse_ocr,
+                            ) {
+                                act = Some(PanelAction::Collapse);
+                            }
+                            let copy_enabled = matches!(state, Some(OcrPanel::Done { .. }));
+                            if action_button(ui, copy_enabled, "复制全文到剪贴板", draw_copy_text)
+                            {
+                                act = Some(PanelAction::CopyAll);
+                            }
+                        });
                     });
                     ui.add_space(6.0);
                     ui.separator();
@@ -1896,6 +1960,20 @@ impl PinApp {
         });
         match act {
             Some(PanelAction::Retry) => self.start_ocr(&ctx),
+            Some(PanelAction::CopyAll) => {
+                if let Some(OcrPanel::Done { text, .. }) = &self.ocr {
+                    match crate::export::copy_text_to_clipboard(text) {
+                        Ok(()) => {
+                            if let Some(OcrPanel::Done { copied, .. }) = &mut self.ocr {
+                                *copied = true;
+                            }
+                            self.toast(&ctx, "已复制全文");
+                        }
+                        Err(e) => self.error_toast(&ctx, format!("复制失败: {e}")),
+                    }
+                }
+            }
+            Some(PanelAction::Collapse) => self.set_panel_open(&ctx, false),
             None => {}
         }
     }
@@ -1921,7 +1999,9 @@ impl PinApp {
                 if error {
                     egui::vec2(0.0, 8.0)
                 } else {
-                    egui::vec2(0.0, -(BAR_H + 10.0))
+                    // 信息 toast 锚窗口底缘上方（原让位底部条带，条带已
+                    // 移入独立小窗，2026-12-25）
+                    egui::vec2(0.0, -8.0)
                 },
             )
             .movable(false)
@@ -1963,6 +2043,15 @@ impl PinApp {
 }
 
 impl eframe::App for PinApp {
+    /// 背景全透明（视口经 run_pin 的 `with_transparent(true)` 开了 alpha）：
+    /// 纯图悬停展宽后，工具条两侧未绘制区**露出桌面**——工具条浮在桌面
+    /// 上（截图覆盖层同款观感，2026-12-24 用户），而非一整块深色底板。
+    /// eframe 默认 clear 是半透明深灰，不覆盖就是「底板」的来源。稳态
+    /// 窗口严格贴图、全窗都有绘制，透明不外露
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // 建窗期置顶补发（with_always_on_top 在部分 WM 不落地，见方法注释）
@@ -2000,11 +2089,10 @@ impl eframe::App for PinApp {
         } else {
             0.0
         };
-        let split_y = if bare {
-            full.max.y
-        } else {
-            (full.max.y - BAR_H).max(full.min.y)
-        };
+        // 工具条在图像下方的独立小窗（2026-12-25 统一，边框/纯图同款），
+        // 图像区占满窗口高
+        let disp = self.base * self.zoom;
+        let split_y = full.max.y;
         // 面板滑入动画：InnerSize 落地（side_w>0）后内容从右缘滑到位（约
         // 150ms 指数趋近），期间图像区/工具栏纹丝不动；滑出窗口外的部分由
         // OS 按窗口边界裁掉，无需手动裁剪。动画未完持续请求重绘
@@ -2027,23 +2115,22 @@ impl eframe::App for PinApp {
         // ——否则中心锚会让图像整体右移 PANEL_W/2 再弹回一帧。展开方向
         // 由上方 side_w 的实际几何反推保证（未落地就按无面板布局）
         let img_w = if bare {
-            full.width()
+            // 悬停展宽后窗口比图宽：图像仍按显示宽绘制（不拉伸）
+            full.width().min(disp.x)
         } else if self.panel_open {
             full.max.x - side_w
         } else {
             full.width().min(base_w)
         };
+        // 图像**左上角锚定**（纯图悬停展宽后窗口只向右/向下生长，图像在
+        // 屏幕上纹丝不动——居中会让它随开合横跳，2026-12-25 用户实测
+        // 「闪一下」；正常模式左侧锚定、右侧是面板位）
         let img_area = Rect::from_min_max(full.min, Pos2::new(full.min.x + img_w, split_y));
         let image_rect = if bare { img_area } else { img_area.shrink(PAD) };
         let panel_rect = Rect::from_min_max(
             Pos2::new(img_area.max.x, full.min.y),
             Pos2::new(full.max.x, split_y),
         );
-        let bar_rect = Rect::from_min_max(Pos2::new(full.min.x, split_y), full.max);
-        // 工具栏锚定**图像区**中心：面板开合改变全宽，若按全宽居中，
-        // 工具栏会随面板右移（用户反馈 2026-11-18）。窄图放不下整排时
-        // 钳回条带内。
-        let toolbar_anchor_x = img_area.center().x;
 
         // 滚轮缩放（先于绘制；窗口尺寸不随缩放变化，R9）。指针悬停右侧
         // 面板时不应用：面板正文是 ScrollArea，对本帧滚动的消费发生在布局
@@ -2168,7 +2255,9 @@ impl eframe::App for PinApp {
         // 选中文字——**文字区拖动 = 选词，面板其余位置拖动 = 移窗**。
         let drag_rect = full;
         let response = ui.allocate_rect(drag_rect, egui::Sense::click_and_drag());
-        // 内边距「框」底色：与条带同色，图像浮在框上（R8）
+        // 内边距「框」底色：与条带同色，图像浮在框上（R8）。纯图模式只铺
+        // 图像区：悬停展宽后两侧**不绘**——视口透明（clear_color 全透明）
+        // 直接露出桌面，工具条浮在桌面上（截图覆盖层同款，2026-12-24 用户）
         ui.painter()
             .rect_filled(img_area, 0.0, ui.visuals().panel_fill);
         // 图像按 zoom 绘制，视口中心对准 view_center（图像逻辑坐标里的
@@ -2176,7 +2265,7 @@ impl eframe::App for PinApp {
         // 内容点保持在中心（中心锚），裁剪矩形钉在 image_rect。view_center
         // 可钳范围 = 可见半宽/半高——图像不超框时钳到中心（自动居中），
         // 超框时可平移（拖图/滚动条），用户 2026-11-28：拖图看区域别拖窗口
-        let disp = self.base * self.zoom;
+        //（disp 已在上方 split_y 处算好：纯图模式反推悬停条带高也要用）
         // 可见半宽/半高不可能超过图像半宽/半高——但「显示尺寸 ≈ 区尺寸」
         // 的边界上 f32 舍入会给出 half > base/2 的假值（min(disp, area) 在
         // 两侧跳变），clamp 断言 min > max 直接 abort（真机 2026-11-28：
@@ -2346,13 +2435,6 @@ impl eframe::App for PinApp {
                 }
             }
         }
-        // 底部条带背景 + 分隔线（按钮由 show_toolbar 画）
-        ui.painter()
-            .rect_filled(bar_rect, 0.0, ui.visuals().panel_fill);
-        ui.painter().line_segment(
-            [bar_rect.left_top(), bar_rect.right_top()],
-            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        );
         // 右侧识别面板底 + 左分隔线（内容由 show_ocr_panel 的 Area 叠放；
         // egui 0.35 无 Context::painter，底色统一在根 ui 画）。按 panel_rect
         // 实宽判定：面板展开稳态与「收起方向过渡帧」（窗口尚未缩回基准宽，
@@ -2412,7 +2494,10 @@ impl eframe::App for PinApp {
                 if let Some(p) = pointer_screen {
                     let target = p - d.grab_offset;
                     if target != d.sent {
-                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            ViewportCommand::OuterPosition(target),
+                        );
                         d.sent = target;
                         // 记录实时落点：「编辑」接力时把合体窗钉回当前位置
                         self.pos = (target.x, target.y);
@@ -2431,23 +2516,54 @@ impl eframe::App for PinApp {
             self.do_copy(&ctx);
         }
 
-        if bare {
-            // 纯图模式：平时只显示图片；鼠标移入窗口时浮出工具条（半透明底
-            // 覆盖在图上），移出即隐藏。hover 进出都要及时刷新——egui 无输入
-            // 事件时不主动重绘，120ms 心跳兜底
-            let hover = ctx
+        // 工具条小窗（2026-12-25 统一）：边框/纯图同款处理——都在图像
+        // **下方**的独立置顶小窗里，本窗口任何模式都不再画条带、不因工
+        // 具条 resize（resize 时 glow 表面重建会闪一帧）。差异只在可见
+        // 性：边框模式**常显**；纯图模式悬停显示 + [`BARE_HIDE_DELAY`]
+        // 延迟消失。小窗**左缘对齐图像左缘**（按钮组从图片左侧起排，
+        // 2026-12-25 用户）、贴屏幕边时钳回屏内。hover 进出要及时刷新
+        // ——egui 无输入事件不主动重绘，120ms 心跳兜底
+        if !bare {
+            self.bare_hover_open = true;
+        } else {
+            let in_pin = ctx
                 .input(|i| i.pointer.latest_pos())
                 .is_some_and(|p| full.contains(p));
-            if hover {
-                let bar = Rect::from_min_max(Pos2::new(full.min.x, full.max.y - BAR_H), full.max);
-                ui.painter()
-                    .rect_filled(bar, 0.0, Color32::from_black_alpha(150));
-                self.show_toolbar(&ctx, bar, toolbar_anchor_x);
+            // 保活延迟：指针离开后小窗再驻留片刻——跨窗瞬间（图像→小
+            // 窗）主窗当帧看不到指针，没有延迟小窗会在指针赶到前消失
+            //（2026-12-25 用户「消失太快来不及点」）。期间任一窗重新见
+            // 到指针即续期
+            let now = std::time::Instant::now();
+            if in_pin || self.toolbar_pointer {
+                self.bare_hover_open = true;
+                self.bare_hover_deadline = now + BARE_HIDE_DELAY;
+            } else if self.bare_hover_open && now >= self.bare_hover_deadline {
+                self.bare_hover_open = false;
+                self.toolbar_pointer = false;
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        } else {
-            self.show_toolbar(&ctx, bar_rect, toolbar_anchor_x);
         }
+        if self.bare_hover_open {
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                // 小窗随按钮行**实测**宽（首帧未量过用 MIN_TOOLBAR_W 保
+                // 底），左右各 8 内边距
+                let row_w = if self.toolbar_row_w > 1.0 {
+                    self.toolbar_row_w
+                } else {
+                    MIN_TOOLBAR_W
+                };
+                let bar_size = Vec2::new(row_w + 16.0, crate::ui::toolbar::BTN + 16.0);
+                let mon = lscreen_capture::monitor_rect_at(
+                    (outer.center().x * self.scale) as i32,
+                    (outer.center().y * self.scale) as i32,
+                );
+                // 按钮组从图像左侧开始（2026-12-25 用户）：小窗左缘对齐
+                // 图像左缘，不居中——宽图时居中会落进图像中部、窄图时
+                // 居中又左侧留空；左对齐后按钮组始终自图像左侧起排
+                let (tx, ty) = clamp_pos((outer.min.x, outer.max.y), bar_size, mon, self.scale);
+                self.show_viewport_toolbar(&ctx, Pos2::new(tx, ty), bar_size);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
         self.show_ocr_panel(ui, panel_rect, reveal);
         self.show_through_confirmation(&ctx);
         self.show_toast(&ctx);
@@ -2589,6 +2705,24 @@ fn draw_collapse_ocr(p: &egui::Painter, r: Rect, c: Color32) {
     // 箭头两翼：从尖端向右上/右下张开（指向左）
     p.line_segment([tip, at(0.54, 0.30)], s);
     p.line_segment([tip, at(0.54, 0.70)], s);
+}
+
+/// 复制全文：两张错位叠放的圆角纸页（前页完整、后页只露右/下边）。
+/// 放在 OCR 面板标题栏「复制全文」图标位（2026-12-25 由工具条文字按钮
+/// 改回面板内图标按钮）。
+fn draw_copy_text(p: &egui::Painter, r: Rect, c: Color32) {
+    let s = Stroke::new(ICON_W, c);
+    let w = r.width();
+    let at = |fx: f32, fy: f32| Pos2::new(r.min.x + w * fx, r.min.y + w * fy);
+    // 后页：只画未被前页遮住的边（上边全长、右边全长、左边上段、
+    // 底边右段）——整框画会被前页压住的左下角透出来
+    p.line_segment([at(0.34, 0.10), at(0.90, 0.10)], s);
+    p.line_segment([at(0.90, 0.10), at(0.90, 0.70)], s);
+    p.line_segment([at(0.90, 0.70), at(0.66, 0.70)], s);
+    p.line_segment([at(0.34, 0.10), at(0.34, 0.30)], s);
+    // 前页：完整圆角纸页
+    let front = Rect::from_min_max(at(0.10, 0.30), at(0.66, 0.90));
+    p.rect_stroke(front, 2.5, s, egui::StrokeKind::Inside);
 }
 
 fn draw_topmost(p: &egui::Painter, r: Rect, c: Color32) {
@@ -2888,20 +3022,55 @@ mod tests {
 
     #[test]
     fn window_width_never_shrinks_below_toolbar_floor() {
-        // 大图：原样 + 四周内边距（R8：窗口 = 图像 + 2*PAD + 条带）
+        // 大图：原样 + 四周内边距（R8：窗口 = 图像 + 2*PAD；工具条在独立
+        // 小窗，不占窗口高，2026-12-25 统一）
         assert_eq!(
             window_size_for_frame(Vec2::new(800.0, 600.0), false),
-            Vec2::new(820.0, 654.0)
+            Vec2::new(820.0, 620.0)
         );
         // 40px 小图：窗口宽钳到工具条保底宽——穿透按钮必须始终在条带上
         assert_eq!(
             window_size_for_frame(Vec2::new(40.0, 40.0), false),
-            Vec2::new(MIN_TOOLBAR_W, 40.0 + 2.0 * PAD + BAR_H)
+            Vec2::new(MIN_TOOLBAR_W, 40.0 + 2.0 * PAD)
         );
         // 深缩放同理：0.25x 的 800px 图也保底
         assert_eq!(
             window_size_at(Vec2::new(200.0, 150.0), false),
-            Vec2::new(MIN_TOOLBAR_W.max(220.0), 150.0 + 2.0 * PAD + BAR_H)
+            Vec2::new(MIN_TOOLBAR_W.max(220.0), 150.0 + 2.0 * PAD)
+        );
+    }
+
+    #[test]
+    fn bare_window_size_hugs_display_without_toolbar_floor() {
+        // 纯图模式窗口 = 图像当前显示尺寸（base × zoom），严格紧贴、无
+        // MIN_TOOLBAR_W 保底——2026-12-24 用户：长图纯图模式「还是显示
+        // 两次的黑边」（旧逻辑窗口宽被钳到 436，宽差被中心锚左右平分成
+        // 两条全高黑边），要求纯图无黑边
+        // 报障场景：900×5000 @2x 竖长图 → base 450×2500，1512×982 屏按
+        // 75% 适配（cap_y 驱动）后显示宽仅百余 pt，远低于工具条保底
+        let usable = usable_screen(Some((0, 0, 1512, 982)), 1.0).unwrap();
+        let (z, _) = initial_layout(900, 5000, 2.0, false, Some(usable));
+        let win = bare_window_size(Vec2::new(450.0, 2500.0), z);
+        assert!(
+            win.x < MIN_TOOLBAR_W,
+            "长图显示宽不得被钳到保底：win={win:?}"
+        );
+        assert!(
+            (win.x - 450.0 * z).abs() < 1e-4 && (win.y - 2500.0 * z).abs() < 1e-4,
+            "纯图窗口必须严格 = base×zoom：win={win:?} z={z}"
+        );
+        // 高度仍贴所在屏 75% 适配目标（初始 zoom 语义不变，只是窗口跟随）
+        assert!(win.y <= usable.y * FIT_SCREEN_PORTION + 1e-3, "win={win:?}");
+        // 极小图同理：40×40 纯图窗口就是 40×40（悬停工具条由换行收纳，
+        // 不再钳大窗口迁就工具条）
+        assert_eq!(
+            bare_window_size(Vec2::new(40.0, 40.0), 1.0),
+            Vec2::new(40.0, 40.0)
+        );
+        // 对照组：宽图（显示宽 ≥ 保底、原本就无黑边）公式不变
+        assert_eq!(
+            bare_window_size(Vec2::new(2800.0, 600.0), 0.5),
+            Vec2::new(1400.0, 300.0)
         );
     }
 
@@ -2912,7 +3081,7 @@ mod tests {
         let (z, frame_display) =
             initial_layout(2800, 1600, 1.0, false, Some(Vec2::new(1600.0, 900.0)));
         let expected = ((1600.0 * FIT_SCREEN_PORTION - 2.0 * PAD) / 2800.0)
-            .min((900.0 * FIT_SCREEN_PORTION - 2.0 * PAD - BAR_H) / 1600.0);
+            .min((900.0 * FIT_SCREEN_PORTION - 2.0 * PAD) / 1600.0);
         assert!((z - expected).abs() < 1e-4, "z={z} expected≈{expected}");
         // 适配后窗口必须 ≤ 目标区（可摆放区×0.75，留呼吸感不铺满）
         let win = window_size_for_frame(frame_display, false);
@@ -2932,8 +3101,8 @@ mod tests {
         assert!((z - MIN_DISPLAY_W / 80.0).abs() < 1e-4, "z={z}");
         let win = window_size_for_frame(frame_display, false);
         assert_eq!(win.x, MIN_TOOLBAR_W);
-        // 放大后的窗口高 ≥ MIN_WINDOW_H
-        assert!(win.y >= MIN_WINDOW_H - 1e-3, "win={win:?}");
+        // 放大后的窗口高 ≥ 图像最小显示高 + 上下内边距
+        assert!(win.y >= MIN_DISPLAY_H + 2.0 * PAD - 1e-3, "win={win:?}");
         // 极端细长横条（400×5）：按高放大（96/5=19.2 → 钳 MAX_ZOOM=16）会
         // 横向爆宽 6420 → 再钳屏幕：z = (1200−20)/400 = 2.95
         let (z2, _) = initial_layout(400, 5, 1.0, false, Some(Vec2::new(1600.0, 900.0)));
@@ -2991,23 +3160,23 @@ mod tests {
     #[test]
     fn ocr_panel_widens_window_without_changing_height() {
         // R3：面板开合只在基准之上加/减 PANEL_W（叠加在 R8 基准之上）；
-        // 正常高度图像的面板开合高度不变（260+54=314 ≥ PANEL_MIN_H，
+        // 正常高度图像的面板开合高度不变（320+20=340 ≥ PANEL_MIN_H，
         // 不触发高度保底）
-        let closed = window_size_at(Vec2::new(300.0, 260.0), false);
-        let open = window_size_at(Vec2::new(300.0, 260.0), true);
+        let closed = window_size_at(Vec2::new(300.0, 320.0), false);
+        let open = window_size_at(Vec2::new(300.0, 320.0), true);
         assert_eq!(open.x, closed.x + PANEL_W);
         assert_eq!(open.y, closed.y);
         // 宽扁贴图开面板：高度抬到 PANEL_MIN_H 保底（识别结果可读，
         // 用户 2026-11-28：宽扁图 OCR「太低、识别结果不好看」）
         let flat_closed = window_size_at(Vec2::new(300.0, 60.0), false);
         let flat_open = window_size_at(Vec2::new(300.0, 60.0), true);
-        assert_eq!(flat_closed.y, 60.0 + 2.0 * PAD + BAR_H);
+        assert_eq!(flat_closed.y, 60.0 + 2.0 * PAD);
         assert_eq!(flat_open.y, PANEL_MIN_H);
         // 极矮贴图（几像素高的横条）开面板：高度抬到 PANEL_MIN_H 保底，
         // 否则面板标题行（复制全部/×）被裁出可视区
         let tiny_closed = window_size_at(Vec2::new(300.0, 4.0), false);
         let tiny_open = window_size_at(Vec2::new(300.0, 4.0), true);
-        assert_eq!(tiny_closed.y, 4.0 + 2.0 * PAD + BAR_H);
+        assert_eq!(tiny_closed.y, 4.0 + 2.0 * PAD);
         assert_eq!(tiny_open.y, PANEL_MIN_H);
     }
 

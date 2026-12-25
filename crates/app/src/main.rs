@@ -2669,6 +2669,10 @@ fn run_pin(
             // 面板展开时宽度再加面板
             .with_inner_size(win)
             .with_decorations(false)
+            // 视口透明 + PinApp::clear_color 全透明：稳态窗口严格贴图、
+            // 全窗都有绘制，透明不外露；仅 InnerSize 落地前的过渡帧
+            // （WM 尺寸与请求有出入时）露桌面而非深色底板
+            .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false);
         let options = eframe::NativeOptions {
